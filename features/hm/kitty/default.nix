@@ -266,9 +266,10 @@ in {
           # tab_bar_style = "custom";
           allow_remote_control = "socket-only";
           listen_on = listenOn;
-          # Global watcher: publishes tab state for the rofi window switcher.
-          # The SIGUSR1 reload (activation reloadKitty) makes running kitties
-          # pick it up.
+          # Global watcher: publishes this kitty's tab state for the rofi window
+          # switcher. After the SIGUSR1 reload (activation reloadKitty), running
+          # kitties publish on their next tab-bar change; focus tracking only
+          # applies to windows created after the reload.
           watcher = "${./kitty_tabs_watcher.py}";
           disable_ligatures = "always";
           # PERF: input_delay/repaint_delay/sync_to_monitor are back at their
