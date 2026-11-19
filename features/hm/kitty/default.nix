@@ -266,6 +266,10 @@ in {
           # tab_bar_style = "custom";
           allow_remote_control = "socket-only";
           listen_on = listenOn;
+          # Global watcher: publishes tab state for the rofi window switcher.
+          # The SIGUSR1 reload (activation reloadKitty) makes running kitties
+          # pick it up.
+          watcher = "${./kitty_tabs_watcher.py}";
           disable_ligatures = "always";
           # PERF: input_delay/repaint_delay/sync_to_monitor are back at their
           # upstream defaults. The old 0/2/no trio targeted ~500 FPS with the
