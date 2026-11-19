@@ -87,8 +87,8 @@ class Debouncer:
     def poke(self) -> None:
         if self.pending:
             return
-        self.pending = True
         self.add_timer(self._on_timer, self.delay, False)
+        self.pending = True
 
     def _on_timer(self, timer_id: Any = None) -> None:
         self.pending = False
@@ -115,9 +115,11 @@ def _ensure_atexit() -> None:
 def flush(boss: Any, focused_os_window_id: int) -> None:
     global _last
     state = snapshot(boss, focused_os_window_id)
-    if state == _last:
+    d = state_dir()
+    if state == _last and os.path.exists(
+            os.path.join(d, '%d.json' % state['pid'])):
         return
-    write_state(state_dir(), state)
+    write_state(d, state)
     _last = state
 
 
@@ -159,4 +161,7 @@ def on_focus_change(boss: Any, window: Any, data: Dict[str, Any]) -> None:
 
 
 def on_quit(boss: Any, window: Any, data: Dict[str, Any]) -> None:
-    _guard(_cleanup)
+    global _last
+    _last = None
+    if data.get('confirmed') and not data.get('aborted'):
+        _guard(_cleanup)

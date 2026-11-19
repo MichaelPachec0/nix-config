@@ -30,6 +30,29 @@ def make_boss():
     return Boss({7: TM([a, b], b)})
 
 
+class FakeKitty:
+    def __enter__(self):
+        import sys
+        import types
+        self.timers = []
+        k = types.ModuleType('kitty')
+        f = types.ModuleType('kitty.fast_data_types')
+
+        def add_timer(cb, delay, repeats):
+            self.timers.append((cb, delay, repeats))
+            return len(self.timers)
+        f.add_timer = add_timer
+        f.current_focused_os_window_id = lambda: 7
+        k.fast_data_types = f
+        self.patch = mock.patch.dict(sys.modules, {
+            'kitty': k, 'kitty.fast_data_types': f})
+        self.patch.start()
+        return self
+
+    def __exit__(self, *a):
+        self.patch.stop()
+
+
 class SnapshotTests(unittest.TestCase):
     def test_snapshot_shape(self):
         s = w.snapshot(make_boss(), 7)
@@ -92,13 +115,29 @@ class DebouncerTests(unittest.TestCase):
         self.assertEqual(len(timers), 2)
 
 
+class DebouncerFailTests(unittest.TestCase):
+    def test_add_timer_failure_does_not_stick(self):
+        calls = []
+
+        def bad(cb, delay, repeats):
+            raise RuntimeError('x')
+        d = w.Debouncer(0.15, lambda: None, bad)
+        with self.assertRaises(RuntimeError):
+            d.poke()
+        d.add_timer = lambda cb, delay, repeats: calls.append(cb)
+        d.poke()
+        self.assertEqual(len(calls), 1)
+
+
 class HookTests(unittest.TestCase):
     def setUp(self):
         w._reset_for_tests()
 
     def test_identical_snapshot_skips_write(self):
-        with mock.patch.object(w, 'write_state') as ws, \
-                mock.patch.object(w, 'state_dir', return_value='/x'):
+        with tempfile.TemporaryDirectory() as t, \
+                mock.patch.object(w, 'state_dir', return_value=t), \
+                mock.patch.object(w, 'write_state',
+                                  wraps=w.write_state) as ws:
             w.flush(make_boss(), 7)
             w.flush(make_boss(), 7)
             self.assertEqual(ws.call_count, 1)
@@ -112,10 +151,68 @@ class HookTests(unittest.TestCase):
             @property
             def os_window_map(self):
                 raise RuntimeError('boom')
-        with mock.patch.object(w, 'traceback') as tb:
+        with FakeKitty() as fk, mock.patch.object(w, 'traceback') as tb:
             w.on_tab_bar_dirty(Bad(), None, {})
+            self.assertEqual(len(fk.timers), 1)
+            fk.timers[0][0](1)
             w.on_tab_bar_dirty(Bad(), None, {})
+            fk.timers[-1][0](1)
         self.assertEqual(tb.print_exc.call_count, 1)
+
+    def test_on_quit_cancelled_keeps_file_and_resets_last(self):
+        with tempfile.TemporaryDirectory() as t, \
+                mock.patch.object(w, 'state_dir', return_value=t):
+            p = os.path.join(t, '%d.json' % os.getpid())
+            w.flush(make_boss(), 7)
+            w.on_quit(None, None, {'confirmed': False})
+            self.assertTrue(os.path.exists(p))
+            w.on_quit(None, None, {'confirmed': True, 'aborted': True})
+            self.assertTrue(os.path.exists(p))
+            w.on_quit(None, None, {'confirmed': True})
+            self.assertFalse(os.path.exists(p))
+            w.flush(make_boss(), 7)
+            self.assertTrue(os.path.exists(p))
+
+    def test_flush_rewrites_externally_deleted_file(self):
+        with tempfile.TemporaryDirectory() as t, \
+                mock.patch.object(w, 'state_dir', return_value=t):
+            p = os.path.join(t, '%d.json' % os.getpid())
+            w.flush(make_boss(), 7)
+            os.unlink(p)
+            w.flush(make_boss(), 7)
+            self.assertTrue(os.path.exists(p))
+
+    def test_hooks_write_via_timer(self):
+        for hook in (w.on_load, w.on_tab_bar_dirty, w.on_focus_change):
+            w._reset_for_tests()
+            with tempfile.TemporaryDirectory() as t, \
+                    mock.patch.dict(os.environ, {'XDG_RUNTIME_DIR': t}), \
+                    mock.patch.object(w.atexit, 'register'), \
+                    FakeKitty() as fk:
+                boss = make_boss()
+                if hook is w.on_load:
+                    hook(boss, {})
+                else:
+                    hook(boss, None, {})
+                self.assertEqual(len(fk.timers), 1)
+                cb, delay, repeats = fk.timers[0]
+                self.assertEqual(delay, 0.15)
+                self.assertFalse(repeats)
+                cb(1)
+                with open(os.path.join(t, 'kitty-tabs',
+                                       '%d.json' % os.getpid())) as f:
+                    got = json.load(f)
+                self.assertEqual(got['os_windows'][0]['id'], 7)
+                self.assertTrue(got['os_windows'][0]['focused'])
+
+    def test_loads_via_runpy(self):
+        import runpy
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            'kitty_tabs_watcher.py')
+        ns = runpy.run_path(path, run_name='__kitty_watcher__')
+        for name in ('on_load', 'on_tab_bar_dirty', 'on_focus_change',
+                     'on_quit'):
+            self.assertTrue(callable(ns[name]))
 
     def test_atexit_registered_removes_file(self):
         with tempfile.TemporaryDirectory() as t, \
