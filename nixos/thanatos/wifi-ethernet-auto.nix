@@ -11,9 +11,9 @@
 #   internet  WiFi off while a wired port passes the HTTP probe (default)
 #   off       never touch the radio
 #
-# The watcher acts on changes only and remembers if it was the one that
-# turned WiFi off, so a manual toggle is left alone. State for the bar is in
-# /run/wifi-ethernet-auto/status.
+# The watcher acts on changes only and remembers, across restarts and
+# reboots, if it was the one that turned WiFi off, so a manual toggle is left
+# alone. State for the bar is in /run/wifi-ethernet-auto/status.
 {
   config,
   lib,
@@ -59,8 +59,11 @@ in {
       RestartSec = 5;
       RuntimeDirectory = "wifi-ethernet-auto";
       RuntimeDirectoryMode = "0755";
-      # The "we turned WiFi off" mark lives here and must survive a restart,
-      # or a restart while wired would strand the radio off.
+      # Keep the status file across a restart so the bar's file watch stays
+      # on a live file. The daemon's own memory (did it turn WiFi off) is not
+      # here: it is in /var/lib/wifi-ethernet-auto/daemon (root only), because
+      # NetworkManager restores "radio off" after a reboot and the daemon must
+      # still know it has to turn WiFi on again.
       RuntimeDirectoryPreserve = "yes";
     };
   };

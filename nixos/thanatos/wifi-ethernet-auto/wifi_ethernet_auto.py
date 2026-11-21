@@ -83,6 +83,7 @@ import argparse  # noqa: E402
 import ctypes  # noqa: E402
 import os  # noqa: E402
 import select  # noqa: E402
+import stat  # noqa: E402
 import subprocess  # noqa: E402
 import sys  # noqa: E402
 import time  # noqa: E402
@@ -91,6 +92,9 @@ PROBE_PERIOD_S = 10
 PROBE_TIMEOUT_S = 4
 TOOL_TIMEOUT_S = 8
 EVENT_BATCH_S = 0.5
+RETRY_S = 5
+START_GRACE_S = 30
+SMALL_FILE_MAX = 64
 
 
 def log(msg):
@@ -143,17 +147,57 @@ def write_atomic(path, text):
         log("cannot write %s: %s" % (path, e))
 
 
-def load_mark(path):
-    return (read_text(path) or "").strip() == "1"
+def read_small(path):
+    """Read a short text file that a non-root user may have put there.
+    The mode file sits in a group-writable directory, so this must not follow
+    a symlink, block on a FIFO, read without limit, or raise on odd bytes.
+    Returns None when the path is not a readable regular file."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        return os.read(fd, SMALL_FILE_MAX).decode("ascii", errors="replace")
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
 
 
-def save_mark(path, value):
-    write_atomic(path, "1\n" if value else "0\n")
+def state_paths(state_dir, run_dir):
+    """(mode file, daemon memory, status file).
+    The daemon memory must survive a reboot: NetworkManager restores "radio
+    off" from its own persisted state, so a mark kept under /run would be
+    gone exactly when it is needed to turn WiFi on again. It lives in a
+    root-only subdirectory of the persisted state directory."""
+    return (
+        os.path.join(state_dir, "mode"),
+        os.path.join(state_dir, "daemon", "memory"),
+        os.path.join(run_dir, "status"),
+    )
+
+
+def load_memory(path):
+    """(we_disabled, prev_want) from the daemon memory file."""
+    vals = {}
+    for line in (read_small(path) or "").splitlines():
+        k, _, v = line.partition("=")
+        vals[k] = v.strip() == "1"
+    return vals.get("we_disabled", False), vals.get("prev_want", False)
+
+
+def save_memory(path, we_disabled, prev_want):
+    write_atomic(path, "we_disabled=%d\nprev_want=%d\n" % (we_disabled, prev_want))
 
 
 class Io:
-    """nmcli / ip / curl. Every method returns the safe value on failure:
-    a tool that is missing, hangs or errors must not stop the daemon."""
+    """nmcli / ip / curl. No method raises: a tool that is missing, hangs
+    or errors must not stop the daemon. The queries eth_ifaces, has_ipv4 and
+    wifi_enabled return None for "could not tell", so the watcher keeps its
+    last state and retries instead of reading a tool failure as a pulled
+    cable. probe and set_wifi return False on failure."""
 
     def __init__(self, uri, expect):
         self.uri = uri
@@ -180,7 +224,7 @@ class Io:
 
     def eth_ifaces(self):
         rc, out = self._try(["nmcli", "-t", "-f", "DEVICE,TYPE", "device"])
-        return parse_eth_ifaces(out) if rc == 0 else []
+        return parse_eth_ifaces(out) if rc == 0 else None
 
     def carrier(self, iface):
         # Reading carrier on an interface that is administratively down gives
@@ -189,20 +233,21 @@ class Io:
 
     def has_ipv4(self, iface):
         rc, out = self._try(["ip", "-4", "-o", "addr", "show", "dev", iface, "scope", "global"])
-        return rc == 0 and bool(out.strip())
+        return bool(out.strip()) if rc == 0 else None
 
     def probe(self, iface):
         # --interface binds the socket to the wired port (SO_BINDTODEVICE, needs
         # root), so the answer is about this port even while WiFi holds the
         # default route. No -L: a portal redirect must count as a failure.
+        # -f: an HTTP error status is a failure whatever the body.
         rc, out = self._try(
-            ["curl", "-4", "-s", "-m", str(PROBE_TIMEOUT_S), "--interface", iface, self.uri]
+            ["curl", "-4", "-s", "-f", "-m", str(PROBE_TIMEOUT_S), "--interface", iface, self.uri]
         )
         return rc is not None and probe_ok(rc, out, self.expect)
 
     def wifi_enabled(self):
         rc, out = self._try(["nmcli", "-t", "-f", "WIFI", "radio"])
-        return rc == 0 and out.strip() == "enabled"
+        return out.strip() == "enabled" if rc == 0 else None
 
     def set_wifi(self, on):
         rc, _ = self._try(["nmcli", "radio", "wifi", "on" if on else "off"])
@@ -212,34 +257,58 @@ class Io:
 
 
 class Watcher:
-    def __init__(self, io, mode_path, mark_path, status_path):
+    def __init__(self, io, mode_path, memory_path, status_path, clock=time.monotonic):
         self.io = io
         self.mode_path = mode_path
-        self.mark_path = mark_path
+        self.memory_path = memory_path
         self.status_path = status_path
-        self.we_disabled = load_mark(mark_path)
-        # Start as if the want was already there when we hold the mark: a
-        # restart while still wired then does nothing, and a restart after the
-        # cable was pulled gets the "on" edge.
-        self.prev_want = self.we_disabled
+        # we_disabled: we turned WiFi off and so may turn it on again.
+        # prev_want: the last "wired is good enough" verdict that was acted on.
+        # Both are loaded from disk so a restart or a reboot continues where
+        # the last run stopped instead of seeing a fresh edge.
+        self.we_disabled, self.prev_want = load_memory(memory_path)
+        # A port first seen by this run starts with the internet verdict the
+        # last run acted on. So a restart while wired does not turn WiFi on
+        # for the three probes it takes to confirm what was already known; if
+        # the internet is in fact gone, two failed probes still drop it.
+        self._seed = self.prev_want
+        # At boot the cable has carrier some seconds before DHCP gives an
+        # address. While the seed is live, a port in that gap makes the step
+        # wait (pending) instead of reading as "wired is gone", which would
+        # turn WiFi on only to turn it off again half a minute later.
+        self._grace_end = clock() + START_GRACE_S
+        self._clock = clock
         self.has_carrier = False
+        # True when a step could not finish (a tool failed, or the radio
+        # command did not succeed). The main loop then retries on a timer,
+        # also when no port has carrier.
+        self.pending = False
         self._deb = {}
         self._last = None
 
-    def step(self, run_probe):
-        """One evaluation. run_probe is False for steps woken by a link or
-        mode event, so a burst of events cannot speed up the debounce."""
-        mode = parse_mode(read_text(self.mode_path))
+    def _sense(self, run_probe):
+        """Return (state, any_carrier), or None if a tool could not tell."""
         ifaces = self.io.eth_ifaces()
+        if ifaces is None:
+            return None
+        seen = []
+        for iface in ifaces:
+            carrier = self.io.carrier(iface)
+            addr = self.io.has_ipv4(iface) if carrier else False
+            if addr is None:
+                return None
+            seen.append((iface, carrier, addr))
+        if self._seed and self._clock() < self._grace_end:
+            if any(c and not a for _, c, a in seen):
+                return None
         for gone in set(self._deb) - set(ifaces):
             del self._deb[gone]
         states = []
-        any_carrier = False
-        for iface in ifaces:
-            deb = self._deb.setdefault(iface, Debounce())
-            carrier = self.io.carrier(iface)
-            any_carrier = any_carrier or carrier
-            addr = carrier and self.io.has_ipv4(iface)
+        for iface, carrier, addr in seen:
+            deb = self._deb.get(iface)
+            if deb is None:
+                deb = self._deb[iface] = Debounce()
+                deb.value = bool(self._seed and addr)
             if not addr:
                 deb.reset()
             elif run_probe:
@@ -247,25 +316,60 @@ class Watcher:
                 # tells the truth about the wired port even in link/off mode.
                 deb.feed(self.io.probe(iface))
             states.append(port_state(carrier, addr, deb.value))
-        self.has_carrier = any_carrier
-        state = aggregate_state(states)
+        self._seed = False
+        return aggregate_state(states), any(c for _, c, _ in seen)
+
+    def step(self, run_probe):
+        """One evaluation. run_probe is False for steps woken by a link or
+        mode event, so a burst of events cannot speed up the debounce."""
+        self.pending = False
+        mode = parse_mode(read_small(self.mode_path))
+        sensed = self._sense(run_probe)
+        if sensed is None:
+            self.pending = True
+            return
+        state, self.has_carrier = sensed
         new_want = wants_wifi_off(mode, state)
         action = decide(self.prev_want, new_want, self.we_disabled)
+        done = True
         if action == "off":
             # Only take the mark if the radio was on and we turned it off; a
             # radio the owner already turned off stays theirs.
-            if self.io.wifi_enabled() and self.io.set_wifi(False):
-                self.we_disabled = True
+            radio = self.io.wifi_enabled()
+            if radio is None:
+                done = False
+            elif radio:
+                done = self.io.set_wifi(False)
+                self.we_disabled = done
         elif action == "on":
-            self.io.set_wifi(True)
+            done = self.io.set_wifi(True)
+            if done:
+                self.we_disabled = False
+        elif self.we_disabled and self.io.wifi_enabled():
+            # The owner turned WiFi back on while we held it off. The radio is
+            # theirs again: a later manual "off" must not be undone by us.
             self.we_disabled = False
-        self.prev_want = new_want
-        save_mark(self.mark_path, self.we_disabled)
+        if done:
+            self.prev_want = new_want
+        else:
+            # Keep prev_want, so the same edge is seen and tried again.
+            self.pending = True
+        save_memory(self.memory_path, self.we_disabled, self.prev_want)
         write_atomic(self.status_path, format_status(state, self.we_disabled, mode))
         now = (mode, state, self.we_disabled)
         if now != self._last:
             log("mode=%s state=%s we_disabled=%d" % (mode, state, self.we_disabled))
             self._last = now
+
+
+def safe_step(watcher, run_probe):
+    """A bug or an odd input in one step must not end the daemon: with WiFi
+    held off and the service in a crash loop, nothing would turn it on."""
+    try:
+        watcher.step(run_probe)
+    except Exception as e:  # noqa: BLE001
+        log("step failed: %r" % (e,))
+        watcher.pending = True
 
 
 IN_CLOSE_WRITE = 0x008
@@ -302,14 +406,11 @@ def main(argv=None):
     ap.add_argument("--run-dir", default="/run/wifi-ethernet-auto")
     a = ap.parse_args(argv)
 
+    mode_path, memory_path, status_path = state_paths(a.state_dir, a.run_dir)
     os.makedirs(a.state_dir, exist_ok=True)
     os.makedirs(a.run_dir, exist_ok=True)
-    watcher = Watcher(
-        Io(a.uri, a.response),
-        os.path.join(a.state_dir, "mode"),
-        os.path.join(a.run_dir, "we-disabled"),
-        os.path.join(a.run_dir, "status"),
-    )
+    os.makedirs(os.path.dirname(memory_path), mode=0o700, exist_ok=True)
+    watcher = Watcher(Io(a.uri, a.response), mode_path, memory_path, status_path)
     ino = inotify_dir(a.state_dir)
     mon = subprocess.Popen(
         ["ip", "monitor", "link", "address"],
@@ -321,12 +422,18 @@ def main(argv=None):
     monfd = mon.stdout.fileno()
     os.set_blocking(monfd, False)
     try:
-        watcher.step(True)
+        safe_step(watcher, True)
         next_probe = time.monotonic() + PROBE_PERIOD_S
         while True:
-            # No timeout without carrier: the daemon then sleeps until the
-            # kernel reports a link change or the mode file changes.
-            timeout = max(0.0, next_probe - time.monotonic()) if watcher.has_carrier else None
+            # No timeout without carrier and with nothing pending: the daemon
+            # then sleeps until the kernel reports a link change or the mode
+            # file changes.
+            if watcher.pending:
+                timeout = RETRY_S
+            elif watcher.has_carrier:
+                timeout = max(0.0, next_probe - time.monotonic())
+            else:
+                timeout = None
             ready, _, _ = select.select([monfd, ino], [], [], timeout)
             if ready:
                 time.sleep(EVENT_BATCH_S)
@@ -334,12 +441,12 @@ def main(argv=None):
                 if not drain(monfd):
                     log("ip monitor exited")
                     return 1
-                had_carrier = watcher.has_carrier
-                watcher.step(False)
-                if watcher.has_carrier and not had_carrier:
-                    next_probe = time.monotonic()
-            if watcher.has_carrier and time.monotonic() >= next_probe:
-                watcher.step(True)
+            had_carrier = watcher.has_carrier
+            due = watcher.has_carrier and time.monotonic() >= next_probe
+            safe_step(watcher, due)
+            if due or (watcher.has_carrier and not had_carrier):
+                # A port that just got carrier is probed one period from now;
+                # it has no address for the first seconds anyway.
                 next_probe = time.monotonic() + PROBE_PERIOD_S
     finally:
         mon.terminate()

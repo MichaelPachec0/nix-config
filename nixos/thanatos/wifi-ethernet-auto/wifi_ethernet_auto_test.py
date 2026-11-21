@@ -89,21 +89,23 @@ class FakeIo:
         self.wifi = True
         self.calls = []
         self.set_ok = True
+        self.nm_down = False  # nmcli device/radio queries fail
+        self.ip_down = False  # ip addr query fails
 
     def eth_ifaces(self):
-        return list(self.ifs)
+        return None if self.nm_down else list(self.ifs)
 
     def carrier(self, i):
         return self.ifs[i][0]
 
     def has_ipv4(self, i):
-        return self.ifs[i][1]
+        return None if self.ip_down else self.ifs[i][1]
 
     def probe(self, i):
         return self.ifs[i][2]
 
     def wifi_enabled(self):
-        return self.wifi
+        return None if self.nm_down else self.wifi
 
     def set_wifi(self, on):
         if not self.set_ok:
@@ -131,7 +133,7 @@ class Parsers(unittest.TestCase):
         )
 
 
-class WatcherTest(unittest.TestCase):
+class WatcherBase(unittest.TestCase):
     def setUp(self):
         self.d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.d)
@@ -155,6 +157,8 @@ class WatcherTest(unittest.TestCase):
         for _ in range(3):
             x.step(True)
 
+
+class WatcherTest(WatcherBase):
     def test_internet_mode_needs_three_probes(self):
         x = self.mk()
         x.step(True)
@@ -281,12 +285,224 @@ class IoFailures(unittest.TestCase):
         raise OSError("tool missing")
 
     def test_all_methods_swallow_errors(self):
-        self.assertEqual(self.io.eth_ifaces(), [])
-        self.assertFalse(self.io.has_ipv4("eth0"))
+        # None = "could not tell", so the watcher keeps its last state
+        # instead of reading a tool failure as a pulled cable.
+        self.assertIsNone(self.io.eth_ifaces())
+        self.assertIsNone(self.io.has_ipv4("eth0"))
         self.assertFalse(self.io.probe("eth0"))
-        self.assertFalse(self.io.wifi_enabled())
+        self.assertIsNone(self.io.wifi_enabled())
         self.assertFalse(self.io.set_wifi(True))
         self.assertFalse(self.io.carrier("no-such-iface-xyz"))
+
+
+class ReviewFixes(WatcherBase):
+    """Sequences found in review where WiFi ended up wrong."""
+
+    def test_restart_in_internet_mode_does_not_flap(self):
+        x = self.mk()
+        self.up(x)
+        y = self.mk()
+        for _ in range(4):
+            y.step(True)
+        self.assertEqual(self.io.calls, [False])
+
+    def test_restart_then_internet_gone_turns_wifi_on(self):
+        x = self.mk()
+        self.up(x)
+        self.io.ifs["eth0"][2] = False
+        y = self.mk()
+        y.step(True)
+        self.assertEqual(self.io.calls, [False])
+        y.step(True)
+        self.assertEqual(self.io.calls, [False, True])
+
+    def test_reboot_away_from_dock_restores_wifi(self):
+        x = self.mk()
+        self.up(x)
+        # Reboot: NetworkManager restores "radio off"; the cable is gone.
+        self.io.ifs["eth0"][0] = False
+        y = self.mk()
+        y.step(True)
+        self.assertEqual(self.io.calls, [False, True])
+
+    def test_reboot_docked_then_unplug_restores_wifi(self):
+        x = self.mk()
+        self.up(x)
+        y = self.mk()
+        y.step(True)
+        self.assertEqual(self.io.calls, [False])
+        self.io.ifs["eth0"][0] = False
+        y.step(False)
+        self.assertEqual(self.io.calls, [False, True])
+
+    def test_boot_docked_waits_for_dhcp_before_deciding(self):
+        x = self.mk()
+        self.up(x)
+        # Reboot on the dock: carrier is there, the DHCP address is not yet.
+        self.io.ifs["eth0"][1] = False
+        now = [100.0]
+        y = w.Watcher(self.io, self.mode, self.mark, self.status, clock=lambda: now[0])
+        y.step(True)
+        self.assertEqual(self.io.calls, [False])
+        self.assertTrue(y.pending)
+        self.io.ifs["eth0"][1] = True
+        now[0] += 5
+        y.step(True)
+        y.step(True)
+        self.assertEqual(self.io.calls, [False])
+        self.assertFalse(y.pending)
+
+    def test_boot_grace_ends_if_no_address_comes(self):
+        x = self.mk()
+        self.up(x)
+        self.io.ifs["eth0"][1] = False
+        now = [100.0]
+        y = w.Watcher(self.io, self.mode, self.mark, self.status, clock=lambda: now[0])
+        y.step(True)
+        now[0] += w.START_GRACE_S + 1
+        y.step(True)
+        self.assertEqual(self.io.calls, [False, True])
+
+    def test_restart_keeps_manual_wifi_on(self):
+        x = self.mk()
+        self.up(x)
+        self.io.wifi = True  # owner turned it back on while wired
+        x.step(True)
+        y = self.mk()
+        for _ in range(4):
+            y.step(True)
+        self.assertEqual(self.io.calls, [False])
+        self.assertTrue(self.io.wifi)
+
+    def test_device_list_failure_keeps_state(self):
+        x = self.mk()
+        self.up(x)
+        self.io.nm_down = True
+        x.step(True)
+        self.assertEqual(self.io.calls, [False])
+        self.assertTrue(x.has_carrier)
+        self.assertTrue(x.pending)
+        self.io.nm_down = False
+        x.step(True)
+        self.assertFalse(x.pending)
+        self.assertEqual(self.io.calls, [False])
+
+    def test_address_query_failure_keeps_state(self):
+        x = self.mk()
+        self.up(x)
+        self.io.ip_down = True
+        x.step(True)
+        self.assertEqual(self.io.calls, [False])
+        self.assertTrue(x.pending)
+
+    def test_failed_wifi_on_is_retried(self):
+        x = self.mk()
+        self.up(x)
+        self.io.ifs["eth0"][0] = False
+        self.io.set_ok = False
+        x.step(False)
+        self.assertTrue(x.pending)
+        self.assertIn("we_disabled=1", self.read_status())
+        self.io.set_ok = True
+        x.step(False)
+        self.assertEqual(self.io.calls, [False, True])
+        self.assertFalse(x.pending)
+
+    def test_failed_wifi_off_is_retried(self):
+        self.io.set_ok = False
+        x = self.mk()
+        self.up(x)
+        self.assertTrue(x.pending)
+        self.io.set_ok = True
+        x.step(True)
+        self.assertEqual(self.io.calls, [False])
+        self.assertIn("we_disabled=1", self.read_status())
+
+    def test_unknown_radio_state_is_retried(self):
+        x = self.mk()
+        x.step(True)
+        x.step(True)
+        self.io.nm_down = True
+        x.step(True)  # third good probe would be the off edge
+        self.assertEqual(self.io.calls, [])
+        self.io.nm_down = False
+        x.step(True)
+        x.step(True)
+        self.assertEqual(self.io.calls, [False])
+
+    def test_mark_dropped_when_owner_takes_radio_back(self):
+        x = self.mk()
+        self.up(x)
+        self.io.wifi = True  # owner: on by hand
+        x.step(True)
+        self.io.wifi = False  # owner: off by hand
+        x.step(True)
+        self.io.ifs["eth0"][0] = False
+        x.step(False)
+        self.assertEqual(self.io.calls, [False])
+        self.assertFalse(self.io.wifi)
+
+
+class ModeFileSafety(unittest.TestCase):
+    """The mode file sits in a directory a whole group may write."""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d)
+        self.p = os.path.join(self.d, "mode")
+
+    def test_binary_content_falls_back(self):
+        with open(self.p, "wb") as f:
+            f.write(b"\xff\xfe\x00garbage")
+        self.assertEqual(w.parse_mode(w.read_small(self.p)), "internet")
+
+    def test_fifo_does_not_block(self):
+        os.mkfifo(self.p)
+        self.assertIsNone(w.read_small(self.p))
+
+    def test_symlink_is_not_followed(self):
+        os.symlink("/dev/zero", self.p)
+        self.assertIsNone(w.read_small(self.p))
+
+    def test_directory_falls_back(self):
+        os.mkdir(self.p)
+        self.assertIsNone(w.read_small(self.p))
+
+    def test_long_file_is_cut(self):
+        with open(self.p, "w") as f:
+            f.write("x" * 100000)
+        self.assertLessEqual(len(w.read_small(self.p)), 64)
+
+    def test_regular_file(self):
+        with open(self.p, "w") as f:
+            f.write("link\n")
+        self.assertEqual(w.read_small(self.p), "link\n")
+
+
+class Hardening(unittest.TestCase):
+    def test_probe_fails_on_http_error_status(self):
+        io = w.Io("http://127.0.0.1:9/", "")
+        seen = []
+        io.run = lambda argv: (seen.append(argv), (0, "x"))[1]
+        io.probe("eth0")
+        self.assertIn("-f", seen[0])
+
+    def test_state_lives_outside_run(self):
+        mode, persist, status = w.state_paths("/var/lib/x", "/run/x")
+        self.assertEqual(mode, "/var/lib/x/mode")
+        self.assertTrue(persist.startswith("/var/lib/x/daemon/"))
+        self.assertTrue(status.startswith("/run/x/"))
+
+    def test_safe_step_survives_exception(self):
+        class Boom:
+            pending = False
+
+            def step(self, run_probe):
+                raise RuntimeError("bug")
+
+        b = Boom()
+        w.safe_step(b, True)
+        self.assertTrue(b.pending)
 
 
 if __name__ == "__main__":
