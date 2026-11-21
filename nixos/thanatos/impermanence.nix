@@ -58,6 +58,7 @@
       "/var/lib/zerotier-one"   # ZeroTier node identity
       # confirmed services
       "/var/lib/NetworkManager"
+      "/var/lib/wifi-ethernet-auto" # wifi-on-ethernet mode chosen in the bar
       "/etc/NetworkManager/system-connections"
       "/var/lib/bluetooth"
       "/var/lib/fprint"

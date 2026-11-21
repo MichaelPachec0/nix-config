@@ -184,6 +184,7 @@
 in {
   imports = [
     ./tlp.nix
+    ./wifi-ethernet-auto.nix
     ./gaming.nix
     ./batt-watts.nix
   ];
