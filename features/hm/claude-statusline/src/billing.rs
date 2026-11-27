@@ -135,10 +135,19 @@ mod tests {
 
     #[test]
     fn invalid_or_missing() {
-        assert_eq!(seg(Some("BILLING_DATE=2026-02-30\n"), (2026, 11, 27), false), None);
+        assert_eq!(
+            seg(Some("BILLING_DATE=2026-02-30\n"), (2026, 11, 27), false),
+            None
+        );
         assert_eq!(seg(Some("BILLING_DATE=\n"), (2026, 11, 27), false), None);
-        assert_eq!(seg(Some("BILLING_DATE=2026-01\n"), (2026, 11, 27), false), None);
-        assert_eq!(seg(Some("BILLING_DATE=0000-01-01\n"), (2026, 11, 27), false), None);
+        assert_eq!(
+            seg(Some("BILLING_DATE=2026-01\n"), (2026, 11, 27), false),
+            None
+        );
+        assert_eq!(
+            seg(Some("BILLING_DATE=0000-01-01\n"), (2026, 11, 27), false),
+            None
+        );
         assert_eq!(seg(None, (2026, 11, 27), false), None);
     }
 
@@ -146,7 +155,10 @@ mod tests {
     fn past_year_9999_is_none() {
         assert!(seg(Some("BILLING_DATE=9999-12-31\n"), (9999, 12, 31), false).is_some());
         // Python: the next candidate leaves datetime's range and the segment is dropped.
-        assert_eq!(seg(Some("BILLING_DATE=9999-11-30\n"), (9999, 12, 31), false), None);
+        assert_eq!(
+            seg(Some("BILLING_DATE=9999-11-30\n"), (9999, 12, 31), false),
+            None
+        );
     }
 
     #[test]

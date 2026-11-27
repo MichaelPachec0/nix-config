@@ -118,7 +118,11 @@ mod tests {
     fn no_repo() {
         let t = tempfile::tempdir().unwrap();
         // Only meaningful when no ancestor of the temp dir is a repo.
-        let has_ancestor_repo = t.path().ancestors().skip(1).any(|a| a.join(".git").exists());
+        let has_ancestor_repo = t
+            .path()
+            .ancestors()
+            .skip(1)
+            .any(|a| a.join(".git").exists());
         if !has_ancestor_repo {
             assert_eq!(git_branch(t.path()), (false, String::new()));
         }
@@ -126,7 +130,10 @@ mod tests {
 
     #[test]
     fn normalize_is_lexical() {
-        assert_eq!(normalize(Path::new("/a/b/../c/./d")), PathBuf::from("/a/c/d"));
+        assert_eq!(
+            normalize(Path::new("/a/b/../c/./d")),
+            PathBuf::from("/a/c/d")
+        );
         assert_eq!(normalize(Path::new("/../a")), PathBuf::from("/a"));
     }
 }

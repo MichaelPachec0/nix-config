@@ -49,7 +49,9 @@ pub fn to_int(v: Option<&Value>) -> u64 {
 pub fn to_int_str(s: &str) -> u64 {
     let head = s.split('.').next().unwrap_or("");
     let digits: String = head.chars().filter(|c| c.is_ascii_digit()).collect();
-    digits.parse().unwrap_or(if digits.is_empty() { 0 } else { u64::MAX })
+    digits
+        .parse()
+        .unwrap_or(if digits.is_empty() { 0 } else { u64::MAX })
 }
 
 /// Python `str()` for the value types Claude Code sends. Arrays, objects and

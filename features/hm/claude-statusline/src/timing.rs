@@ -58,7 +58,11 @@ pub fn update_state(claude_dir: &Path, sid: &str, cur_api: u64, now_ms: u64, raw
         let _ = fs::write(&path, format!("{cur_api}|{anchor}|{took}"));
         let _ = fs::write(claude_dir.join("statusline-last-input.json"), raw);
     }
-    Timing { have_msg, took, since: now_ms.saturating_sub(anchor) }
+    Timing {
+        have_msg,
+        took,
+        since: now_ms.saturating_sub(anchor),
+    }
 }
 
 #[cfg(test)]
@@ -82,7 +86,14 @@ mod tests {
     fn first_call_no_api() {
         let t = tempfile::tempdir().unwrap();
         let got = update_state(t.path(), "s", 0, 5000, b"{}");
-        assert_eq!(got, Timing { have_msg: false, took: 0, since: 0 });
+        assert_eq!(
+            got,
+            Timing {
+                have_msg: false,
+                took: 0,
+                since: 0
+            }
+        );
         assert!(!state(t.path(), "s").exists());
         assert!(!t.path().join("statusline-last-input.json").exists());
     }
@@ -92,17 +103,40 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         fs::write(state(t.path(), "s"), "1000|5000|0").unwrap();
         let got = update_state(t.path(), "s", 4000, 9000, b"{\"x\":1}");
-        assert_eq!(got, Timing { have_msg: true, took: 3000, since: 0 });
-        assert_eq!(fs::read_to_string(state(t.path(), "s")).unwrap(), "4000|9000|3000");
-        assert_eq!(fs::read(t.path().join("statusline-last-input.json")).unwrap(), b"{\"x\":1}");
+        assert_eq!(
+            got,
+            Timing {
+                have_msg: true,
+                took: 3000,
+                since: 0
+            }
+        );
+        assert_eq!(
+            fs::read_to_string(state(t.path(), "s")).unwrap(),
+            "4000|9000|3000"
+        );
+        assert_eq!(
+            fs::read(t.path().join("statusline-last-input.json")).unwrap(),
+            b"{\"x\":1}"
+        );
     }
 
     #[test]
     fn first_message_without_state() {
         let t = tempfile::tempdir().unwrap();
         let got = update_state(t.path(), "s", 700, 9000, b"{}");
-        assert_eq!(got, Timing { have_msg: true, took: 700, since: 0 });
-        assert_eq!(fs::read_to_string(state(t.path(), "s")).unwrap(), "700|9000|700");
+        assert_eq!(
+            got,
+            Timing {
+                have_msg: true,
+                took: 700,
+                since: 0
+            }
+        );
+        assert_eq!(
+            fs::read_to_string(state(t.path(), "s")).unwrap(),
+            "700|9000|700"
+        );
     }
 
     #[test]
@@ -110,8 +144,18 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         fs::write(state(t.path(), "s"), "4000|9000|3000").unwrap();
         let got = update_state(t.path(), "s", 4000, 21000, b"{}");
-        assert_eq!(got, Timing { have_msg: true, took: 3000, since: 12000 });
-        assert_eq!(fs::read_to_string(state(t.path(), "s")).unwrap(), "4000|9000|3000");
+        assert_eq!(
+            got,
+            Timing {
+                have_msg: true,
+                took: 3000,
+                since: 12000
+            }
+        );
+        assert_eq!(
+            fs::read_to_string(state(t.path(), "s")).unwrap(),
+            "4000|9000|3000"
+        );
     }
 
     #[test]
@@ -119,7 +163,14 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         fs::write(state(t.path(), "s"), "4000|9000|3000").unwrap();
         let got = update_state(t.path(), "s", 100, 21000, b"{}");
-        assert_eq!(got, Timing { have_msg: true, took: 0, since: 0 });
+        assert_eq!(
+            got,
+            Timing {
+                have_msg: true,
+                took: 0,
+                since: 0
+            }
+        );
     }
 
     #[test]
@@ -127,7 +178,14 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         fs::write(state(t.path(), "s"), "12|x").unwrap();
         let got = update_state(t.path(), "s", 12, 50, b"{}");
-        assert_eq!(got, Timing { have_msg: true, took: 0, since: 50 });
+        assert_eq!(
+            got,
+            Timing {
+                have_msg: true,
+                took: 0,
+                since: 50
+            }
+        );
     }
 
     #[test]
@@ -135,12 +193,26 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         fs::write(state(t.path(), "s"), "").unwrap();
         let got = update_state(t.path(), "s", 0, 777, b"{}");
-        assert_eq!(got, Timing { have_msg: true, took: 0, since: 777 });
+        assert_eq!(
+            got,
+            Timing {
+                have_msg: true,
+                took: 0,
+                since: 777
+            }
+        );
     }
 
     #[test]
     fn unwritable_dir_still_reports() {
         let got = update_state(Path::new("/nonexistent/claude"), "s", 10, 99, b"{}");
-        assert_eq!(got, Timing { have_msg: true, took: 10, since: 0 });
+        assert_eq!(
+            got,
+            Timing {
+                have_msg: true,
+                took: 10,
+                since: 0
+            }
+        );
     }
 }
