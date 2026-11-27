@@ -27,9 +27,13 @@ in {
   home.packages = let
     claude = inputs.llm-agents.packages.${pkgs.stdenv.hostPlatform.system}.claude-code;
     real = "${claude}/bin/claude";
+    # The test (claude-exec-hook-test.c) runs /bin/sh -c cases through the
+    # built hook; a failure fails the build.
     execHook = pkgs.runCommandCC "claude-exec-hook" {} ''
       mkdir -p $out/lib
       $CC -shared -fPIC -O2 -Wall -Wextra -Werror -o $out/lib/claude-exec-hook.so ${./claude-exec-hook.c} -ldl
+      $CC -O2 -Wall -Wextra -Werror -o hook-test ${./claude-exec-hook-test.c}
+      ./hook-test $out/lib/claude-exec-hook.so
     '';
   in [
     (lib.hiPrio (pkgs.writeShellScriptBin "claude" ''

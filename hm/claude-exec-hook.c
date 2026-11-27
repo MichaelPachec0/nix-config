@@ -11,6 +11,12 @@
  * Bun spawns with vfork() then execve() from libc, so execve runs in a vfork
  * child that shares the parent's memory: no malloc, no dlsym, no writes to
  * environ. The real functions are looked up once, at load time.
+ *
+ * Claude Code runs every command string (statusLine, hooks) as
+ * `/bin/sh -c <string>`. When the string is one absolute path to an
+ * executable file, the shell would only exec that path, so the hook execs it
+ * directly and saves the shell start (bash: about 3 ms on every status line
+ * refresh). Only bash's own environment touches (`_`, SHLVL) are lost.
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -19,7 +25,9 @@
 #include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <limits.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 extern char **environ;
@@ -74,6 +82,31 @@ static void move_to(const char *what, size_t len) {
     errno = saved;
 }
 
+/* One absolute path of plain characters: nothing the shell would expand,
+ * split or interpret. */
+static int plain_path(const char *s) {
+    if (s[0] != '/') return 0;
+    for (size_t n = 0; s[n]; n++) {
+        char c = s[n];
+        int ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                 c == '/' || c == '.' || c == '_' || c == '+' || c == '-';
+        if (!ok || n >= PATH_MAX - 1) return 0;
+    }
+    return 1;
+}
+
+/* The path to exec in place of `/bin/sh -c <path>`, or NULL to keep the
+ * shell. Only syscalls here: this runs in a vfork child. */
+static const char *direct_target(const char *path, char *const argv[]) {
+    if (!path || strcmp(path, "/bin/sh") != 0) return NULL;
+    if (!argv || !argv[0] || !argv[1] || !argv[2] || argv[3]) return NULL;
+    if (strcmp(argv[1], "-c") != 0 || !plain_path(argv[2])) return NULL;
+    struct stat st;
+    if (stat(argv[2], &st) != 0 || !S_ISREG(st.st_mode)) return NULL;
+    if (access(argv[2], X_OK) != 0) return NULL;
+    return argv[2];
+}
+
 /* A child of the session (not the session re-execing itself) is leaving. */
 static int is_child(void) { return owner > 0 && getpid() != owner; }
 
@@ -82,6 +115,13 @@ int execve(const char *path, char *const argv[], char *const envp[]) {
     char *env[env_count(envp) + 2];
     env_filter(envp, env);
     move_to("0\n", 2);
+    const char *direct = direct_target(path, argv);
+    if (direct) {
+        char *dargv[] = {(char *)direct, NULL};
+        real_execve(direct, dargv, env);
+        /* Still here (ENOEXEC: a script without a shebang line, which bash
+         * runs as a shell script): let the shell handle it as before. */
+    }
     return real_execve(path, argv, env);
 }
 
