@@ -58,9 +58,58 @@ pub fn vwidth(text: &str) -> usize {
     w + text[start..].width()
 }
 
+/// Parse the payload. Python's json accepts lone UTF-16 surrogate escapes
+/// (a JS string cut inside an emoji); serde_json rejects the whole document.
+/// On failure, retry once with unpaired surrogates replaced by U+FFFD.
+fn parse(raw: &[u8]) -> Option<Value> {
+    match serde_json::from_slice(raw) {
+        Ok(v) => Some(v),
+        Err(_) => serde_json::from_slice(&repair_surrogates(raw)?).ok(),
+    }
+}
+
+/// Hex value of a `\uXXXX` escape whose backslash is at `i`.
+fn escape_at(b: &[u8], i: usize) -> Option<u16> {
+    if b.get(i) != Some(&b'\\') || b.get(i + 1) != Some(&b'u') {
+        return None;
+    }
+    let hex = std::str::from_utf8(b.get(i + 2..i + 6)?).ok()?;
+    u16::from_str_radix(hex, 16).ok()
+}
+
+/// Copy of `raw` with unpaired surrogate escapes replaced by `\ufffd`, or
+/// None when there are none (the parse error has another cause).
+fn repair_surrogates(raw: &[u8]) -> Option<Vec<u8>> {
+    let (mut out, mut i, mut changed) = (Vec::with_capacity(raw.len()), 0, false);
+    while i < raw.len() {
+        if raw[i] != b'\\' {
+            out.push(raw[i]);
+            i += 1;
+            continue;
+        }
+        match escape_at(raw, i) {
+            Some(0xD800..=0xDBFF) if matches!(escape_at(raw, i + 6), Some(0xDC00..=0xDFFF)) => {
+                out.extend_from_slice(&raw[i..i + 12]);
+                i += 12;
+            }
+            Some(0xD800..=0xDFFF) => {
+                out.extend_from_slice(b"\\ufffd");
+                i += 6;
+                changed = true;
+            }
+            _ => {
+                // Any other escape: copy the backslash and the escaped byte.
+                out.extend_from_slice(&raw[i..(i + 2).min(raw.len())]);
+                i += 2;
+            }
+        }
+    }
+    changed.then_some(out)
+}
+
 pub fn render(raw: &[u8], ctx: &Ctx) -> String {
-    let data = match serde_json::from_slice::<Value>(raw) {
-        Ok(v @ Value::Object(_)) => v,
+    let data = match parse(raw) {
+        Some(v @ Value::Object(_)) => v,
         _ => Value::Object(Default::default()),
     };
     let l = labels(ctx.emoji);
@@ -299,6 +348,19 @@ mod tests {
         assert_eq!(render(b"\xff\xfe{", &c), render(b"{}", &c));
         assert_eq!(render(b"[1,2]", &c), render(b"{}", &c));
         assert_eq!(render(b"", &c), "");
+    }
+
+    #[test]
+    fn lone_surrogate_does_not_blank_line() {
+        // A JS string cut inside an emoji serialises as a lone surrogate
+        // escape; Python's json accepts it, serde_json rejects the document.
+        let got = run(r#"{"model":{"display_name":"Opus"},"session_name":"fix \ud83d"}"#);
+        assert_eq!(got, format!("{MAGENTA}Opus{RESET}"));
+        // A valid pair and an escaped backslash stay untouched.
+        assert_eq!(
+            run(r#"{"model":{"display_name":"a\ud83d\ude00 \\ud83d"},"x":"\udc00"}"#),
+            format!("{MAGENTA}a\u{1f600} \\ud83d{RESET}")
+        );
     }
 
     #[test]
