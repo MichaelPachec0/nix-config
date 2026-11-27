@@ -512,6 +512,80 @@ in {
   systemd.user.slices.session = protectSlice;
   systemd.user.slices.app = protectSlice;
   systemd.user.slices.background = protectSlice;
+
+  # Claude sessions: 6-7 at once, each compiling or booting VMs outside nix, so
+  # none of it reaches nix-daemon's budget. The claude wrapper in
+  # hm/home-thanatos.nix starts each session here, and one cap covers them all.
+  #
+  # MemoryHigh, never MemoryMax: high only throttles and reclaims into zswap,
+  # max OOM-kills. Measured with a 256M cap: 640M of text survives at 255M
+  # resident, and 640M with 20% random data does too, both in seconds with no
+  # kills. Sessions idle at ~350M each, so 7 leave ~5.5G for builds.
+  #
+  # Two settings keep it from hanging at the cap, and both are needed. With
+  # writeback denied, an incompressible page can neither enter the pool nor
+  # reach disk, so a 256M cap hung with only 8M of random data over it. With
+  # writeback open the page is stored raw instead, but a raw entry stays charged
+  # to the cgroup and shrinker_enabled=0 means nothing evicts it, so that alone
+  # hangs too. MemoryZSwapMax closes it: at the limit zswap_store() writes back
+  # the oldest entry and sends the page to swap, the same disk tier as
+  # nix-daemon. 4G of pool holds ~16G of compressible pages at the usual 4x.
+  #
+  # 10G, was 8G, and now only a runaway guard: the working cap is on
+  # agents-tools below. At 8G, tools (5G) plus 13 sessions (~3.2G) crossed it,
+  # and a parent over MemoryHigh makes every child reclaim on allocation. On
+  # 2026-11-20 each session had 1-4M pages of direct reclaim and 0.2-8.8 s of
+  # full memory stall, with zswpin ~1:1 against anon refaults: a JS heap has
+  # no cold pages, GC touches it all, so whatever reclaim took came straight
+  # back. sock_throttled 1111 too, so the API stream was throttled as well.
+  # 10G clears tools plus sessions, so sessions are reclaimed only by global
+  # pressure, by age, against the desktop's idle pages.
+  systemd.user.slices.agents.sliceConfig = {
+    MemoryAccounting = true;
+    MemoryHigh = "10G";
+    MemoryZSwapMax = "4G";
+    MemoryZSwapWriteback = true;
+    CPUWeight = 20;
+  };
+  # Everything sessions start (Bash commands, LSP and MCP servers, hooks), moved
+  # here by the LD_PRELOAD exec hook the claude wrapper in hm/home-thanatos.nix
+  # loads. The name nests it in agents.slice, so the 10G guard above still
+  # covers it. CPUWeight 10 against 100 per session scope: the session stays
+  # responsive while builds wait. A capped pool so tool overflow goes to disk
+  # and the zswap pool stays for the sessions. 2G: at 512M (2026-11-17) ~6.6G
+  # of compile and VM pages went straight to NVMe overnight, and at 1G with
+  # the 5G cap below (2026-11-20) ~5.9G still did (1.5M pswpout, 0.5M of it
+  # writeback). Compiler pages compress ~3.2x, so 2G keeps ~6G of them in RAM.
+  # Half of agents.slice's 4G zswap budget.
+  #
+  # MemoryHigh 5G is the working cap for all agent work: the tools take every
+  # stall so the sessions take none. On 2026-11-20 the tools held 5.2G of file
+  # cache (14M anon) and filled the shared parent budget, so reclaim at the
+  # agents level pushed the sessions' own anon into zswap and they refaulted
+  # it back. Here the tools' own cache and anon are reclaimed first.
+  systemd.user.slices.agents-tools.sliceConfig = {
+    MemoryAccounting = true;
+    MemoryHigh = "5G";
+    MemoryZSwapMax = "2G";
+    MemoryZSwapWriteback = true;
+    CPUWeight = 10;
+  };
+  # The cgroup the hook writes children into. A slice cannot hold processes, so
+  # this service holds one: Delegate keeps systemd from moving the foreign
+  # processes back out, KillMode=process and no restart on switch keep running
+  # tools alive when the unit changes.
+  systemd.user.services.agents-tools-pool = {
+    description = "cgroup for processes started by Claude sessions";
+    wantedBy = ["default.target"];
+    restartIfChanged = false;
+    serviceConfig = {
+      Slice = "agents-tools.slice";
+      Delegate = true;
+      KillMode = "process";
+      ExecStart = "${pkgs.coreutils}/bin/sleep infinity";
+      Restart = "always";
+    };
+  };
   # The two -graphical slices are shipped by the uwsm package (symlinked into
   # /etc/systemd/user), so these are drop-ins over existing units rather than
   # fresh ones -- same asDropin strategy the rest of this file uses.
