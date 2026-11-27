@@ -3,3 +3,4 @@ pub mod fmt;
 pub mod value;
 pub mod git;
 pub mod billing;
+pub mod timing;
