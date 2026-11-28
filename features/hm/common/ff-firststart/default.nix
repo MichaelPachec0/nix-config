@@ -41,7 +41,7 @@
     text = ''
       export FF_FS_DIR=${lib.escapeShellArg cfg.stateDir}
       export FF_FS_SECONDS=${toString cfg.seconds}
-      exec ${pkgs.python3}/bin/python3 ${./ff_firststart.py} "$@"
+      exec ${pkgs.python3}/bin/python3 -P ${./ff_firststart.py} "$@"
     '';
   };
 

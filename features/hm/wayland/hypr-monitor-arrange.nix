@@ -24,7 +24,7 @@
     runtimeInputs = [pkgs.python3];
     text = ''
       export PYTHONPATH=${hyprIpc}''${PYTHONPATH:+:$PYTHONPATH}
-      exec python3 ${./hypr_monitor_arrange.py} "$@"
+      exec python3 -P ${./hypr_monitor_arrange.py} "$@"
     '';
   };
 in {

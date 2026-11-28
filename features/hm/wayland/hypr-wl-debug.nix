@@ -27,7 +27,7 @@
     name = "qs-wl-ring";
     runtimeInputs = [pkgs.python3];
     text = ''
-      exec python3 ${./qs_wl_ring.py} "$@"
+      exec python3 -P ${./qs_wl_ring.py} "$@"
     '';
   };
 

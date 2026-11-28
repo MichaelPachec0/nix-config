@@ -29,7 +29,7 @@
     name = "fix-stuck-keys";
     runtimeInputs = [pkgs.python3 pkgs.libnotify];
     text = ''
-      exec python3 ${./fix_stuck_keys.py} "$@"
+      exec python3 -P ${./fix_stuck_keys.py} "$@"
     '';
   };
 in {
