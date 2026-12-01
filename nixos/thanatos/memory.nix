@@ -504,6 +504,10 @@ in {
     overrideStrategy = "asDropin";
     serviceConfig = {
       MemoryAccounting = true;
+      # Hard ceiling every user unit inherits; the stock 8M is below the 25M
+      # store-preload-lock pins (rofi's binary plus its 61 libraries, so a
+      # press under memory pressure does not page them back in for ~1.5 s).
+      LimitMEMLOCK = "64M";
       MemoryLow = guiReserve;
       ManagedOOMPreference = "avoid";
       MemoryZSwapWriteback = false;
