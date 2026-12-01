@@ -1,0 +1,43 @@
+--- a/lib/src/parser.c	2026-11-30 23:38:55.123418794 -0800
++++ b/lib/src/parser.c	2026-11-30 23:38:55.127418776 -0800
+@@ -1649,7 +1649,10 @@
+         }
+ 
+         case TSParseActionTypeReduce: {
+-          bool is_fragile = table_entry.action_count > 1;
++          const TSParseAction *last_action = &table_entry.actions[table_entry.action_count - 1];
++          uint32_t action_count = table_entry.action_count;
++          if (last_action->type == TSParseActionTypeShift && last_action->shift.repetition) action_count--;
++          bool is_fragile = action_count > 1;
+           bool end_of_non_terminal_extra = lookahead.ptr == NULL;
+           LOG("reduce sym:%s, child_count:%u", SYM_NAME(action.reduce.symbol), action.reduce.child_count);
+           StackVersion reduction_version = ts_parser__reduce(
+--- a/lib/src/subtree.c	2026-11-30 23:38:55.123418794 -0800
++++ b/lib/src/subtree.c	2026-11-30 23:38:55.127418776 -0800
+@@ -315,7 +315,13 @@
+       grandchild.data.is_inline ||
+       grandchild.ptr->child_count < 2 ||
+       grandchild.ptr->ref_count > 1 ||
+-      grandchild.ptr->symbol != symbol
++      grandchild.ptr->symbol != symbol ||
++      // Don't split a node holding a repetition's content (e.g. `seq($.a, $.b)`). Content never
++      // starts with the repetition, and error repeats have no content.
++      (
++        symbol != ts_builtin_sym_error_repeat &&
++        ts_subtree_symbol(ts_subtree_children(grandchild)[0]) != symbol
++      )
+     ) break;
+ 
+     ts_subtree_children(tree)[0] = ts_subtree_from_mut(grandchild);
+@@ -330,6 +336,11 @@
+     MutableSubtree child = ts_subtree_to_mut_unsafe(ts_subtree_children(tree)[0]);
+     MutableSubtree grandchild = ts_subtree_to_mut_unsafe(ts_subtree_children(child)[child.ptr->child_count - 1]);
+     ts_subtree_summarize_children(grandchild, language);
++    // `grandchild` now starts at its new first child, so it takes that child's parse state,
++    // unless it has none.
++    if (grandchild.ptr->parse_state != TS_TREE_STATE_NONE) {
++      grandchild.ptr->parse_state = ts_subtree_parse_state(ts_subtree_children(grandchild)[0]);
++    }
+     ts_subtree_summarize_children(child, language);
+     ts_subtree_summarize_children(tree, language);
+   }

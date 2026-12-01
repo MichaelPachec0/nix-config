@@ -1,0 +1,95 @@
+--- a/lib/src/query.c
++++ b/lib/src/query.c
+@@ -1156,7 +1156,9 @@
+ //
+ // The caller retains ownership of the passed-in memory. However, the clone that is created by this
+ // function will be managed by the state set.
+-static inline void analysis_state_set__insert_sorted(
++//
++// Returns whether the item was inserted.
++static inline bool analysis_state_set__insert_sorted(
+   AnalysisStateSet *self,
+   AnalysisStateSet *pool,
+   AnalysisState *borrowed_item
+@@ -1167,6 +1169,41 @@
+     AnalysisState *new_item = analysis_state_pool__clone_or_reuse(pool, borrowed_item);
+     array_insert(self, index, new_item);
+   }
++  return !exists;
++}
++
++// A one-entry memo in front of `analysis_state_set__insert_sorted`.
++//
++// It holds the last state that a search of the set found to be present already,
++// and it is dropped as soon as anything is inserted into the set. So while it is
++// valid the set has not changed since that search, and searching again for an
++// equal state would end the same way: found, nothing inserted. Skipping that
++// search therefore never changes the contents of the set.
++typedef struct {
++  AnalysisState state;
++  bool is_valid;
++} AnalysisStateMemo;
++
++static inline void analysis_state_set__insert_sorted_with_memo(
++  AnalysisStateSet *self,
++  AnalysisStateSet *pool,
++  AnalysisStateMemo *memo,
++  AnalysisState *borrowed_item
++) {
++  if (memo->is_valid) {
++    AnalysisState *memo_state = &memo->state;
++    if (
++      memo_state->step_index == borrowed_item->step_index &&
++      memo_state->depth == borrowed_item->depth &&
++      analysis_state__compare(&memo_state, &borrowed_item) == 0
++    ) return;
++  }
++  if (analysis_state_set__insert_sorted(self, pool, borrowed_item)) {
++    memo->is_valid = false;
++  } else {
++    memo->state = *borrowed_item;
++    memo->is_valid = true;
++  }
+ }
+ 
+ // Inserts a clone of the passed-in item at the end position of this list.
+@@ -1527,6 +1564,13 @@
+         }
+       }
+ 
++      // Most of the states produced below are duplicates of one produced a moment
++      // earlier for the same `state`, because many lookahead symbols lead to the
++      // same place.
++      AnalysisStateMemo next_memo, deeper_memo;
++      next_memo.is_valid = false;
++      deeper_memo.is_valid = false;
++
+       const TSStateId parse_state = analysis_state__top(state)->parse_state;
+       const TSSymbol parent_symbol = analysis_state__top(state)->parent_symbol;
+       const TSFieldId parent_field_id = analysis_state__top(state)->field_id;
+@@ -1635,9 +1679,10 @@
+             };
+ 
+             if (analysis_state__recursion_depth(&next_state) > recursion_depth_limit) {
+-              analysis_state_set__insert_sorted(
++              analysis_state_set__insert_sorted_with_memo(
+                 &analysis->deeper_states,
+                 &analysis->state_pool,
++                &deeper_memo,
+                 &next_state
+               );
+               continue;
+@@ -1687,7 +1732,12 @@
+               } else if (next_state.depth == 0) {
+                 array_insert_sorted_by(&analysis->final_step_indices, , next_state.step_index);
+               } else {
+-                analysis_state_set__insert_sorted(&analysis->next_states, &analysis->state_pool, &next_state);
++                analysis_state_set__insert_sorted_with_memo(
++                  &analysis->next_states,
++                  &analysis->state_pool,
++                  &next_memo,
++                  &next_state
++                );
+               }
+             }
+ 

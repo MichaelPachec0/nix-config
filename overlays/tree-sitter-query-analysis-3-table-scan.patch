@@ -1,0 +1,82 @@
+--- a/lib/src/query.c
++++ b/lib/src/query.c
+@@ -1918,12 +1918,36 @@
+   //   2) All of the parse states where one of these symbols can end, along
+   //      with information about the node that would be created.
+   //   3) A list of predecessor states for each state.
++  //
++  // The subgraphs do not change during the scan, so look them up by symbol
++  // through a table (index + 1, or zero for a symbol that has no subgraph)
++  // instead of searching the sorted array once per parse action.
++  uint32_t subgraph_table_size = subgraphs.size > 0 ? (uint32_t)array_back(&subgraphs)->symbol + 1 : 0;
++  uint32_t *subgraph_table = subgraph_table_size > 0
++    ? ts_calloc(subgraph_table_size, sizeof(uint32_t))
++    : NULL;
++  for (unsigned i = 0; i < subgraphs.size; i++) {
++    subgraph_table[array_get(&subgraphs, i)->symbol] = i + 1;
++  }
++
+   StatePredecessorMap predecessor_map = state_predecessor_map_new(self->language);
+   for (TSStateId state = 1; state < (uint16_t)self->language->state_count; state++) {
+     unsigned subgraph_index, exists;
++    const TSParseAction *prev_actions = NULL;
++    unsigned prev_action_count = 0;
+     LookaheadIterator lookahead_iterator = ts_language_lookaheads(self->language, state);
+     while (ts_lookahead_iterator__next(&lookahead_iterator)) {
+       if (lookahead_iterator.action_count) {
++        // Many lookahead symbols of one state share the same list of actions.
++        // Within one state, handling a list a second time adds nothing: each
++        // subgraph already ends with a node for this state, and each successor
++        // state already ends its predecessor list with this state.
++        if (
++          lookahead_iterator.actions == prev_actions &&
++          lookahead_iterator.action_count == prev_action_count
++        ) continue;
++        prev_actions = lookahead_iterator.actions;
++        prev_action_count = lookahead_iterator.action_count;
+         for (unsigned i = 0; i < lookahead_iterator.action_count; i++) {
+           const TSParseAction *action = &lookahead_iterator.actions[i];
+           if (action->type == TSParseActionTypeReduce) {
+@@ -1935,13 +1959,9 @@
+               &aliases_end
+             );
+             for (const TSSymbol *symbol = aliases; symbol < aliases_end; symbol++) {
+-              array_search_sorted_by(
+-                &subgraphs,
+-                .symbol,
+-                *symbol,
+-                &subgraph_index,
+-                &exists
+-              );
++              subgraph_index = *symbol < subgraph_table_size ? subgraph_table[*symbol] : 0;
++              exists = subgraph_index != 0;
++              subgraph_index--;
+               if (exists) {
+                 AnalysisSubgraph *subgraph = array_get(&subgraphs, subgraph_index);
+                 if (subgraph->nodes.size == 0 || array_back(&subgraph->nodes)->state != state) {
+@@ -1972,13 +1992,9 @@
+             &aliases_end
+           );
+           for (const TSSymbol *symbol = aliases; symbol < aliases_end; symbol++) {
+-            array_search_sorted_by(
+-              &subgraphs,
+-              .symbol,
+-              *symbol,
+-              &subgraph_index,
+-              &exists
+-            );
++            subgraph_index = *symbol < subgraph_table_size ? subgraph_table[*symbol] : 0;
++            exists = subgraph_index != 0;
++            subgraph_index--;
+             if (exists) {
+               AnalysisSubgraph *subgraph = array_get(&subgraphs, subgraph_index);
+               if (
+@@ -1993,6 +2009,8 @@
+     }
+   }
+ 
++  ts_free(subgraph_table);
++
+   // For each subgraph, compute the preceding states by walking backward
+   // from the end states using the predecessor map.
+   Array(AnalysisSubgraphNode) next_nodes = array_new();

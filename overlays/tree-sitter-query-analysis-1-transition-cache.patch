@@ -1,0 +1,230 @@
+--- a/lib/src/query.c	2026-11-30 09:39:01.172215173 -0800
++++ b/lib/src/query.c	2026-11-30 09:39:01.176215176 -0800
+@@ -262,16 +262,6 @@
+ 
+ typedef Array(AnalysisState *) AnalysisStateSet;
+ 
+-typedef struct {
+-  AnalysisStateSet states;
+-  AnalysisStateSet next_states;
+-  AnalysisStateSet deeper_states;
+-  AnalysisStateSet state_pool;
+-  Array(uint16_t) final_step_indices;
+-  Array(TSSymbol) finished_parent_symbols;
+-  bool did_abort;
+-} QueryAnalysis;
+-
+ /*
+  * AnalysisSubgraph - A subset of the states in the parse table that are used
+  * in constructing nodes with a certain symbol. Each state is accompanied by
+@@ -294,6 +284,41 @@
+ typedef Array(AnalysisSubgraph) AnalysisSubgraphArray;
+ 
+ /*
++ * AnalysisTransition - One way to advance from a given position (parse state
++ * and child index) within a subgraph: the lookahead symbol, the position it
++ * leads to, and the index of the first subgraph node at that position.
++ *
++ * The transitions of a position depend only on the parse table and on the
++ * subgraph, not on the pattern being analyzed, so they are computed once and
++ * reused for every analysis state that reaches the same position.
++ */
++typedef struct {
++  TSSymbol symbol;
++  AnalysisSubgraphNode successor;
++  uint32_t node_index;
++} AnalysisTransition;
++
++typedef struct {
++  uint64_t key; // 0 means empty
++  uint32_t offset;
++  uint32_t count;
++} AnalysisTransitionSlot;
++
++typedef struct {
++  AnalysisStateSet states;
++  AnalysisStateSet next_states;
++  AnalysisStateSet deeper_states;
++  AnalysisStateSet state_pool;
++  Array(uint16_t) final_step_indices;
++  Array(TSSymbol) finished_parent_symbols;
++  Array(AnalysisTransition) transitions;
++  AnalysisTransitionSlot *transition_slots;
++  uint32_t transition_slot_capacity;
++  uint32_t transition_slot_count;
++  bool did_abort;
++} QueryAnalysis;
++
++/*
+  * StatePredecessorMap - A map that stores the predecessors of each parse state.
+  * This is used during query analysis to determine which parse states can lead
+  * to which reduce actions.
+@@ -1188,6 +1213,10 @@
+     .state_pool = array_new(),
+     .final_step_indices = array_new(),
+     .finished_parent_symbols = array_new(),
++    .transitions = array_new(),
++    .transition_slots = NULL,
++    .transition_slot_capacity = 0,
++    .transition_slot_count = 0,
+     .did_abort = false,
+   };
+ }
+@@ -1199,6 +1228,8 @@
+   analysis_state_set__delete(&self->state_pool);
+   array_delete(&self->final_step_indices);
+   array_delete(&self->finished_parent_symbols);
++  array_delete(&self->transitions);
++  ts_free(self->transition_slots);
+ }
+ 
+ /***********************
+@@ -1302,6 +1333,101 @@
+   array_insert(&self->pattern_map, index, new_entry);
+ }
+ 
++static inline AnalysisTransitionSlot *query_analysis__transition_slot(
++  QueryAnalysis *self,
++  uint64_t key
++) {
++  uint32_t mask = self->transition_slot_capacity - 1;
++  uint32_t i = (uint32_t)((key * 0x9E3779B97F4A7C15ull) >> 32) & mask;
++  for (;;) {
++    AnalysisTransitionSlot *slot = &self->transition_slots[i];
++    if (slot->key == key || slot->key == 0) return slot;
++    i = (i + 1) & mask;
++  }
++}
++
++// Get the transitions out of the given position in a subgraph, computing them
++// from the parse table the first time the position is seen. The result is an
++// offset into `self->transitions`; it stays valid until the next call.
++static uint32_t query_analysis__transitions(
++  QueryAnalysis *self,
++  const TSLanguage *language,
++  const AnalysisSubgraph *subgraph,
++  unsigned subgraph_index,
++  TSStateId parse_state,
++  unsigned child_index,
++  uint32_t *count
++) {
++  uint64_t key = (((uint64_t)subgraph_index + 1) << 32) | ((uint64_t)parse_state << 16) | (uint16_t)child_index;
++
++  if (self->transition_slot_count * 2 >= self->transition_slot_capacity) {
++    AnalysisTransitionSlot *old_slots = self->transition_slots;
++    uint32_t old_capacity = self->transition_slot_capacity;
++    self->transition_slot_capacity = old_capacity ? old_capacity * 2 : 256;
++    self->transition_slots = ts_calloc(self->transition_slot_capacity, sizeof(AnalysisTransitionSlot));
++    for (uint32_t i = 0; i < old_capacity; i++) {
++      if (old_slots[i].key) *query_analysis__transition_slot(self, old_slots[i].key) = old_slots[i];
++    }
++    ts_free(old_slots);
++  }
++
++  AnalysisTransitionSlot *slot = query_analysis__transition_slot(self, key);
++  if (slot->key == key) {
++    *count = slot->count;
++    return slot->offset;
++  }
++
++  // Follow every possible path in the parse table, but only keep the ones that
++  // lead to states that are part of the subgraph.
++  uint32_t offset = self->transitions.size;
++  LookaheadIterator lookahead_iterator = ts_language_lookaheads(language, parse_state);
++  while (ts_lookahead_iterator__next(&lookahead_iterator)) {
++    AnalysisSubgraphNode successor = {
++      .state = parse_state,
++      .child_index = child_index,
++    };
++    if (lookahead_iterator.action_count) {
++      const TSParseAction *action = &lookahead_iterator.actions[lookahead_iterator.action_count - 1];
++      if (action->type == TSParseActionTypeShift) {
++        if (!action->shift.extra) {
++          successor.state = action->shift.state;
++          successor.child_index++;
++        }
++      } else {
++        continue;
++      }
++    } else if (lookahead_iterator.next_state != 0) {
++      successor.state = lookahead_iterator.next_state;
++      successor.child_index++;
++    } else {
++      continue;
++    }
++
++    unsigned node_index, exists;
++    array_search_sorted_with(
++      &subgraph->nodes,
++      analysis_subgraph_node__compare, &successor,
++      &node_index, &exists
++    );
++    if (node_index >= subgraph->nodes.size) continue;
++    const AnalysisSubgraphNode *node = array_get(&subgraph->nodes, node_index);
++    if (node->state != successor.state || node->child_index != successor.child_index) continue;
++
++    array_push(&self->transitions, ((AnalysisTransition) {
++      .symbol = lookahead_iterator.symbol,
++      .successor = successor,
++      .node_index = node_index,
++    }));
++  }
++
++  slot->key = key;
++  slot->offset = offset;
++  slot->count = self->transitions.size - offset;
++  self->transition_slot_count++;
++  *count = slot->count;
++  return offset;
++}
++
+ // Walk the subgraph for this non-terminal, tracking all of the possible
+ // sequences of progress within the pattern.
+ static void ts_query__perform_analysis(
+@@ -1414,37 +1540,15 @@
+ 
+       // Follow every possible path in the parse table, but only visit states that
+       // are part of the subgraph for the current symbol.
+-      LookaheadIterator lookahead_iterator = ts_language_lookaheads(self->language, parse_state);
+-      while (ts_lookahead_iterator__next(&lookahead_iterator)) {
+-        TSSymbol sym = lookahead_iterator.symbol;
+-
+-        AnalysisSubgraphNode successor = {
+-          .state = parse_state,
+-          .child_index = child_index,
+-        };
+-        if (lookahead_iterator.action_count) {
+-          const TSParseAction *action = &lookahead_iterator.actions[lookahead_iterator.action_count - 1];
+-          if (action->type == TSParseActionTypeShift) {
+-            if (!action->shift.extra) {
+-              successor.state = action->shift.state;
+-              successor.child_index++;
+-            }
+-          } else {
+-            continue;
+-          }
+-        } else if (lookahead_iterator.next_state != 0) {
+-          successor.state = lookahead_iterator.next_state;
+-          successor.child_index++;
+-        } else {
+-          continue;
+-        }
+-
+-        unsigned node_index;
+-        array_search_sorted_with(
+-          &subgraph->nodes,
+-          analysis_subgraph_node__compare, &successor,
+-          &node_index, &exists
+-        );
++      uint32_t transition_count;
++      uint32_t transition_offset = query_analysis__transitions(
++        analysis, self->language, subgraph, subgraph_index, parse_state, child_index, &transition_count
++      );
++      for (uint32_t t = 0; t < transition_count; t++) {
++        const AnalysisTransition *transition = array_get(&analysis->transitions, transition_offset + t);
++        TSSymbol sym = transition->symbol;
++        AnalysisSubgraphNode successor = transition->successor;
++        unsigned node_index = transition->node_index;
+         while (node_index < subgraph->nodes.size) {
+           AnalysisSubgraphNode *node = array_get(&subgraph->nodes, node_index);
+           node_index++;

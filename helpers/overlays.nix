@@ -26,15 +26,73 @@
       # WORKAROUND: the neotest lua package fails its tests under nixpkgs, so
       # build it with doCheck off inside neovim's lua set. Drop this override
       # when https://github.com/nvim-neotest/neotest/issues/530 is fixed.
-      neovim-unwrapped = prev.neovim-unwrapped.overrideAttrs (old: {
-        lua = old.lua.override {
-          packageOverrides = final': prev': {
-            neotest = prev'.neotest.overrideAttrs (oa: {
-              doCheck = false;
-            });
+      #
+      # tree-sitter query compile patches (ON: set the flag below to false to
+      # build neovim against the stock libtree-sitter). nvim compiles a
+      # language's queries the first time that language is shown, and nearly
+      # all of that time is ts_query__perform_analysis in lib/src/query.c.
+      # Measured on tree-sitter 0.26.11 (2026-11-30), instructions to compile
+      # all five query kinds nvim-treesitter ships, stock -> patched:
+      # typescript 2146 M -> 837 M, cpp 3355 M -> 1103 M, javascript 1176 M
+      # -> 424 M, python 762 M -> 330 M, rust 1016 M -> 436 M, nix 98 M ->
+      # 63 M. Analysis results compared identical on all 1154 queries of the
+      # 320 installed grammars, and the debug traces on 39 of them.
+      #   1: cache the parse-table transitions of each subgraph position
+      #      instead of recomputing them for every analysis state.
+      #   2: skip the sorted-set search for a state that the previous search
+      #      found present, as long as nothing was inserted since.
+      #   3: parse-table scan: look subgraphs up through a table, and handle
+      #      each action list once per state.
+      # Only neovim's copy is patched (`.override`), so nothing else that
+      # depends on tree-sitter is rebuilt. All three are written against
+      # 0.26.11, apply in this order, and need a rebase when query.c changes.
+      #
+      # tree-sitter-incremental-repeat-reuse.patch (same flag) is upstream
+      # tree-sitter PR #6153 (merged 2026-11-16, not in 0.26.11), rebased to
+      # 0.26.11. Stock marks every node reduced by a repeat rule (`*_repeat1`)
+      # fragile, because the table entry also holds the repetition SHIFT that
+      # the parser skips, so an edit inside a long list re-shifts every
+      # element. Measured median reparse per one-char edit, stock -> patched:
+      # nixpkgs python-packages.nix 16.4 -> 0.05 ms, all-packages.nix 3.4 ->
+      # 0.04 ms, maintainer-list.nix 9.3 -> 0.04 ms, 7k-line json 0.64 ->
+      # 0.02 ms, 7.5k-line yaml 10.8 -> 0.06 ms; full parses unchanged.
+      # Random-edit fuzz (incremental vs fresh parse, nix json lua python
+      # yaml): no difference on error-free text; on text with syntax errors
+      # error recovery can pick another tree, as stock also does.
+      # DROP WHEN nixpkgs' tree-sitter contains upstream merge commit
+      # d3f4609518515557af750bcbb729ec7f2233dbea (not in v0.27.2, the latest
+      # release on 2026-12-01). Check on each nixpkgs bump:
+      #   gh api repos/tree-sitter/tree-sitter/compare/v<VERSION>...d3f4609518515557af750bcbb729ec7f2233dbea --jq .status
+      # "behind" or "identical" means the release has it: delete this patch
+      # and this paragraph.
+      neovim-unwrapped = let
+        enableTreeSitterQueryAnalysisPatches = true;
+        base =
+          if enableTreeSitterQueryAnalysisPatches
+          then
+            prev.neovim-unwrapped.override {
+              tree-sitter = prev.tree-sitter.overrideAttrs (old: {
+                patches =
+                  (old.patches or [])
+                  ++ [
+                    ../overlays/tree-sitter-query-analysis-1-transition-cache.patch
+                    ../overlays/tree-sitter-query-analysis-2-insert-memo.patch
+                    ../overlays/tree-sitter-query-analysis-3-table-scan.patch
+                    ../overlays/tree-sitter-incremental-repeat-reuse.patch
+                  ];
+              });
+            }
+          else prev.neovim-unwrapped;
+      in
+        base.overrideAttrs (old: {
+          lua = old.lua.override {
+            packageOverrides = final': prev': {
+              neotest = prev'.neotest.overrideAttrs (oa: {
+                doCheck = false;
+              });
+            };
           };
-        };
-      });
+        });
       # The custom vim plugins now live in flake-playground and are injected via
       # inputs.flake-playground.overlays.vimPlugins (added to the list below).
       # Only the one non-moved override remains here.
