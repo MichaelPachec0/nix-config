@@ -91,6 +91,32 @@
       cfg.packages)
   );
 
+  # One seed file per locked app; a name with no seed fails the evaluation
+  # instead of the unit.
+  lockSeeds =
+    map (n:
+      assert lib.assertMsg (cfg.packages ? ${n})
+      "services.storePreload.lock: no package named ${n} (have: ${lib.concatStringsSep " " (lib.attrNames cfg.packages)})";
+        "${seedDir}/${n}")
+    cfg.lock;
+  # Seed files list one store path per line, the real binary first.
+  storePreloadLock = pkgs.writeShellApplication {
+    name = "store-preload-lock";
+    runtimeInputs = [pkgs.vmtouch];
+    text = ''
+      files=()
+      for seed in "$@"; do
+        while IFS= read -r f || [ -n "$f" ]; do
+          if [ -n "$f" ]; then files+=("$f"); fi
+        done < "$seed"
+      done
+      [ "''${#files[@]}" -gt 0 ] || { echo "store-preload-lock: no files in $*" >&2; exit 1; }
+      # -f: seed entries are mostly symlinks (lib/libX.so.6 -> libX.so.6.0.0),
+      # which vmtouch otherwise skips, silently locking nothing.
+      exec vmtouch -f -l "''${files[@]}"
+    '';
+  };
+
   # Exactly what the systemd user unit sees: writeShellApplication's
   # runtimeInputs, nothing else. Measured on the running system as
   # coreutils:findutils:gnugrep:gnused:systemd, with no tracked app. The unit
@@ -160,6 +186,20 @@ in {
         Parallel readers. 4 is measured, not chosen: cold compressed reads go
         722 -> 1469 MB/s from 1 reader to 4, then degrade as decompression
         competes with the readers for cores.
+      '';
+    };
+
+    lock = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = ["rofi"];
+      description = ''
+        Apps whose seed files (the real binary and its ldd closure) stay
+        mlocked for the whole session. Warming alone does not last: under
+        memory pressure rofi's 61 libraries were evicted between presses, and
+        paging them back in took 1.3-1.7 s before rofi even connected to the
+        compositor (160 ms warm), so a key press looked like it did nothing.
+        rofi's seed is ~25 MB. Needs LimitMEMLOCK raised on user@.service
+        (the stock 8M hard limit is below that).
       '';
     };
 
@@ -257,6 +297,28 @@ in {
         OnUnitActiveSec = "5min";
         AccuracySec = "5s";
         Unit = "store-preload-record.service";
+      };
+    };
+
+    # Pins the lock apps' seed files for the session: vmtouch -l mlocks every
+    # page and stays in the foreground until stopped. A locked page-cache page
+    # stays resident for every process that maps it, so rofi starts warm no
+    # matter what reclaim did meanwhile. A changed seed (new rofi) restarts
+    # the unit on switch, which re-reads only ~25 MB.
+    systemd.user.services.store-preload-lock = lib.mkIf (cfg.lock != []) {
+      Unit = {
+        Description = "Keep the bound apps' binaries and libraries in RAM";
+        After = ["graphical-session.target"];
+        PartOf = ["graphical-session.target"];
+      };
+      Install.WantedBy = ["graphical-session.target"];
+      Service = {
+        ExecStart = "${storePreloadLock}/bin/store-preload-lock ${lib.concatStringsSep " " lockSeeds}";
+        # Must not exceed the hard limit user@.service grants (64M on
+        # thanatos); mlock past it fails with ENOMEM and the unit restarts.
+        LimitMEMLOCK = "64M";
+        Restart = "on-failure";
+        RestartSec = 30;
       };
     };
   };
