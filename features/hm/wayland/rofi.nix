@@ -40,6 +40,27 @@ in {
     #     buildInputs = (old.buildInputs or []) ++ (with pkgs.xorg; [xcbutilkeysyms]);
     #   });
     # package = pkgs.rofi-wayland.override {inherit rofi-unwrapped;};
+
+    # rofi with every fsync turned into a no-op. On exit the rofi-top plugin
+    # rewrites ~/.config/rofi/config.top through g_key_file_save_to_file,
+    # which fsyncs twice. Behind a build's writeback on /home that measured
+    # 179 + 169 ms, and rofi holds its rofi.pid lock until it returns, so a
+    # Super+Space pressed meanwhile starts a rofi that sees the lock and
+    # exits: the press does nothing. Nothing rofi writes (config.top, entry
+    # history) is worth a durable flush.
+    #
+    # Linked in with patchelf --add-needed, NOT LD_PRELOAD: patchelf puts
+    # libeatmydata first in DT_NEEDED, so glib's fsync binds to it (checked
+    # with LD_DEBUG=bindings), and nothing leaks into children. drun/run
+    # launch through app-run into a systemd scope, which inherits rofi's
+    # environment; a preload there would strip fsync from Firefox too.
+    rofiNoSync = pkgs.rofi-unwrapped.overrideAttrs (old: {
+      postFixup =
+        (old.postFixup or "")
+        + ''
+          ${lib.getExe pkgs.patchelf} --add-needed ${pkgs.libeatmydata}/lib/libeatmydata.so $out/bin/rofi
+        '';
+    });
     rofi-bt =
       pkgs.rofi-bluetooth.overrideAttrs
       # WARN: --status complains about bc not found, add it.
@@ -74,6 +95,7 @@ in {
   in {
     programs.rofi = {
       # inherit package;
+      package = pkgs.rofi.override {rofi-unwrapped = rofiNoSync;};
       enable = true;
       theme = "gruvbox-dark-hard";
       extraConfig = {
