@@ -59,12 +59,29 @@
       # Random-edit fuzz (incremental vs fresh parse, nix json lua python
       # yaml): no difference on error-free text; on text with syntax errors
       # error recovery can pick another tree, as stock also does.
-      # DROP WHEN nixpkgs' tree-sitter contains upstream merge commit
-      # d3f4609518515557af750bcbb729ec7f2233dbea (not in v0.27.2, the latest
-      # release on 2026-12-01). Check on each nixpkgs bump:
-      #   gh api repos/tree-sitter/tree-sitter/compare/v<VERSION>...d3f4609518515557af750bcbb729ec7f2233dbea --jq .status
-      # "behind" or "identical" means the release has it: delete this patch
-      # and this paragraph.
+      #
+      # tree-sitter-changed-ranges-backport.patch (same flag) backports four
+      # upstream commits to lib/src/get_changed_ranges.c: df34e2e8 and
+      # b5c74b4d (perf: end-byte-only compares, deferred external token
+      # lookup) and 0ee93ac8 and 4d790343 (fixes: don't trust a match partway
+      # through a node, or on a rebuilt node with errors). nvim diffs old and
+      # new tree after every parse, and with the repeat patch that diff was
+      # most of the per-keystroke cost. Measured in nvim (LanguageTree:parse
+      # after a one-char edit, median), before -> after: python-packages.nix
+      # 11 -> 5.7 ms, maintainer-list.nix 7.5 -> 2.6 ms, all-packages.nix
+      # 2.6 -> 1.1 ms. Changed ranges checked sound (upstream scope-sequence
+      # method) on about 11k reparses in 5 languages; trees unchanged.
+      # DROP WHEN nixpkgs' tree-sitter source already has the fixed code (none
+      # of it is in v0.27.2, the latest release on 2026-12-01). Check the code,
+      # not commit ancestry: patch releases are cherry-picks with new hashes.
+      # On each nixpkgs bump, with src=$(nix eval --raw nixpkgs#tree-sitter.src):
+      #   grep -c 'shift.repetition) action_count--' $src/lib/src/parser.c
+      #   grep -c prev_external_subtree $src/lib/src/get_changed_ranges.c
+      # First > 0: drop tree-sitter-incremental-repeat-reuse.patch (upstream
+      # d3f46095). Second > 0: drop tree-sitter-changed-ranges-backport.patch
+      # (upstream df34e2e8 0ee93ac8 4d790343 b5c74b4d). Both 0 on 0.26.11. If
+      # only the first is > 0, the release may already carry df34e2e8 (an
+      # ancestor of d3f46095), so expect to trim the changed-ranges patch.
       neovim-unwrapped = let
         enableTreeSitterQueryAnalysisPatches = true;
         base =
@@ -79,6 +96,7 @@
                     ../overlays/tree-sitter-query-analysis-2-insert-memo.patch
                     ../overlays/tree-sitter-query-analysis-3-table-scan.patch
                     ../overlays/tree-sitter-incremental-repeat-reuse.patch
+                    ../overlays/tree-sitter-changed-ranges-backport.patch
                   ];
               });
             }

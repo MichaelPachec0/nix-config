@@ -1,0 +1,158 @@
+Backport of four upstream tree-sitter commits to lib/src/get_changed_ranges.c,
+applied on 0.26.11 after tree-sitter-incremental-repeat-reuse.patch. Upstream
+semantics are unchanged; only line offsets differ.
+
+  df34e2e8cf48d3d26330205d36770b32e3d51ac9 perf(lib): compare only end bytes in get_changed_ranges
+  0ee93ac8336ffdb99198750cb456c4f932d4bc19 fix(lib): don't trust a changed-ranges match partway through a node
+  4d7903436fcce9c7d4d0cab76dfacfcfe67f98c3 fix(lib): don't trust a changed-ranges match on a rebuilt node with errors
+  b5c74b4d907e2b9b8fdc88f914d7abe9144486a1 perf(lib): defer external token lookup in changed ranges
+
+--- a/lib/src/get_changed_ranges.c
++++ b/lib/src/get_changed_ranges.c
+@@ -142,7 +142,7 @@
+   const TSLanguage *language;
+   unsigned visible_depth;
+   bool in_padding;
+-  Subtree prev_external_token;
++  Subtree prev_external_subtree;
+ } Iterator;
+ 
+ static Iterator iterator_new(
+@@ -162,7 +162,7 @@
+     .language = language,
+     .visible_depth = 1,
+     .in_padding = false,
+-    .prev_external_token = NULL_SUBTREE,
++    .prev_external_subtree = NULL_SUBTREE,
+   };
+ }
+ 
+@@ -189,6 +189,20 @@
+   }
+ }
+ 
++static uint32_t iterator_start_byte(const Iterator *self) {
++  const TreeCursorEntry *entry = array_back(&self->cursor.stack);
++  uint32_t result = entry->position.bytes;
++  if (!self->in_padding) result += ts_subtree_padding(*entry->subtree).bytes;
++  return result;
++}
++
++static uint32_t iterator_end_byte(const Iterator *self) {
++  const TreeCursorEntry *entry = array_back(&self->cursor.stack);
++  uint32_t result = entry->position.bytes + ts_subtree_padding(*entry->subtree).bytes;
++  if (!self->in_padding) result += ts_subtree_size(*entry->subtree).bytes;
++  return result;
++}
++
+ static bool iterator_tree_is_visible(const Iterator *self) {
+   TreeCursorEntry entry = *array_back(&self->cursor.stack);
+   if (ts_subtree_visible(*entry.subtree)) return true;
+@@ -280,9 +294,8 @@
+ 
+       position = child_right;
+       if (!ts_subtree_extra(*child)) structural_child_index++;
+-      Subtree last_external_token = ts_subtree_last_external_token(*child);
+-      if (last_external_token.ptr) {
+-        self->prev_external_token = last_external_token;
++      if (ts_subtree_has_external_tokens(*child)) {
++        self->prev_external_subtree = *child;
+       }
+     }
+   } while (did_descend);
+@@ -308,9 +321,8 @@
+ 
+     const Subtree *parent = array_back(&self->cursor.stack)->subtree;
+     uint32_t child_index = entry.child_index + 1;
+-    Subtree last_external_token = ts_subtree_last_external_token(*entry.subtree);
+-    if (last_external_token.ptr) {
+-      self->prev_external_token = last_external_token;
++    if (ts_subtree_has_external_tokens(*entry.subtree)) {
++      self->prev_external_subtree = *entry.subtree;
+     }
+     if (ts_subtree_child_count(*parent) > child_index) {
+       Length position = length_add(entry.position, ts_subtree_total_size(*entry.subtree));
+@@ -339,6 +351,13 @@
+   }
+ }
+ 
++static Subtree iterator_prev_external_token(Iterator *self) {
++  if (self->prev_external_subtree.ptr && self->prev_external_subtree.ptr->child_count > 0) {
++    self->prev_external_subtree = ts_subtree_last_external_token(self->prev_external_subtree);
++  }
++  return self->prev_external_subtree;
++}
++
+ typedef enum {
+   IteratorDiffers,
+   IteratorMayDiffer,
+@@ -346,8 +365,8 @@
+ } IteratorComparison;
+ 
+ static IteratorComparison iterator_compare(
+-  const Iterator *old_iter,
+-  const Iterator *new_iter
++  Iterator *old_iter,
++  Iterator *new_iter
+ ) {
+   Subtree old_tree = NULL_SUBTREE;
+   Subtree new_tree = NULL_SUBTREE;
+@@ -381,11 +400,18 @@
+     new_state == TS_TREE_STATE_NONE ||
+     ((old_state == ERROR_STATE) != (new_state == ERROR_STATE)) ||
+     old_error_cost != new_error_cost ||
++    // Error recovery isn't local, so a rebuilt subtree containing an error can differ inside even
++    // when its summary matches.
++    (old_error_cost > 0 && old_tree.ptr != new_tree.ptr) ||
+     old_has_external_tokens != new_has_external_tokens ||
+     ts_subtree_has_changes(old_tree) ||
+     (
+       old_has_external_tokens &&
+-      !ts_subtree_external_scanner_state_eq(old_iter->prev_external_token, new_iter->prev_external_token)
++      old_iter->prev_external_subtree.ptr != new_iter->prev_external_subtree.ptr &&
++      !ts_subtree_external_scanner_state_eq(
++        iterator_prev_external_token(old_iter),
++        iterator_prev_external_token(new_iter)
++      )
+     )
+   ) {
+     return IteratorMayDiffer;
+@@ -453,11 +479,23 @@
+       included_range_differences,
+       included_range_difference_index,
+       position.bytes,
+-      iterator_end_position(&old_iter).bytes
++      iterator_end_byte(&old_iter)
+     )) {
+       comparison = IteratorMayDiffer;
+     }
+ 
++    // A match only shows that a whole subtree is unchanged. Partway through one, after ascending
++    // past a change inside it, its remaining children can still differ.
++    if (
++      comparison == IteratorMatches &&
++      (
++        (!old_iter.in_padding && iterator_start_byte(&old_iter) < position.bytes) ||
++        (!new_iter.in_padding && iterator_start_byte(&new_iter) < position.bytes)
++      )
++    ) {
++      comparison = IteratorMayDiffer;
++    }
++
+     bool is_changed = false;
+     switch (comparison) {
+       // If the subtrees are definitely identical, move to the end
+@@ -499,11 +537,11 @@
+     // Ensure that both iterators are caught up to the current position.
+     while (
+       !iterator_done(&old_iter) &&
+-      iterator_end_position(&old_iter).bytes <= next_position.bytes
++      iterator_end_byte(&old_iter) <= next_position.bytes
+     ) iterator_advance(&old_iter);
+     while (
+       !iterator_done(&new_iter) &&
+-      iterator_end_position(&new_iter).bytes <= next_position.bytes
++      iterator_end_byte(&new_iter) <= next_position.bytes
+     ) iterator_advance(&new_iter);
+ 
+     // Ensure that both iterators are at the same depth in the tree.
