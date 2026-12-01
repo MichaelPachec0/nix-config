@@ -103,6 +103,24 @@
           else prev.neovim-unwrapped;
       in
         base.overrideAttrs (old: {
+          # neovim-treesitter-injection-memo.patch: a combined injection
+          # (markdown_inline html_tag, markdown html_block) makes nvim rerun
+          # the injection query on every parsed tree of that language after
+          # any region is parsed, so each markdown scroll rescanned all inline
+          # trees seen so far. The patch keeps each injected tree's matches,
+          # keyed by the TSTree object (an edit or reparse makes a new one),
+          # and replays them. Root trees are not kept: they are reparsed on
+          # every change, and on a 66k-line file their entry cost 26 MB of
+          # Lua heap. Measured, 90 page scrolls, real UI, 0.12.6, stock ->
+          # patched: LuaSnip DOC.md 0.76-0.82 -> 0.49-0.52 s, tokio
+          # CHANGELOG 0.63-0.71 -> 0.33-0.40 s, snacks CHANGELOG 1.9 ->
+          # 0.8-0.87 s. Injection trees and highlight captures identical to
+          # stock on 4 files with edits, sync and async parsing. Not upstream
+          # (neovim master 2026-12-01 still scans every tree). DROP WHEN
+          # nixpkgs' runtime/lua/vim/treesitter/languagetree.lua no longer
+          # sets full_scan from has_combined_injections, or the patch fails
+          # to apply.
+          patches = (old.patches or []) ++ [../overlays/neovim-treesitter-injection-memo.patch];
           lua = old.lua.override {
             packageOverrides = final': prev': {
               neotest = prev'.neotest.overrideAttrs (oa: {
