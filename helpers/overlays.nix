@@ -1,4 +1,7 @@
 {inputs, ...}: let
+  # Patch stacks live in overlays/<project>/series (+ project.toml); see
+  # helpers/patch-series.nix and the patch-migrate tool.
+  patchSeries = import ./patch-series.nix;
   # A module that applies the given overlay list. Works for both NixOS and
   # home-manager (standalone) since both expose `nixpkgs.overlays`.
   mkOverlayModules = overlays: {nixpkgs.overlays = overlays;};
