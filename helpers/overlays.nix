@@ -117,7 +117,7 @@
           # nixpkgs' runtime/lua/vim/treesitter/languagetree.lua no longer
           # sets full_scan from has_combined_injections, or the patch fails
           # to apply.
-          patches = (old.patches or []) ++ [../overlays/neovim-treesitter-injection-memo.patch];
+          patches = (old.patches or []) ++ (patchSeries.readSeries ../overlays/neovim);
           lua = old.lua.override {
             packageOverrides = final': prev': {
               neotest = prev'.neotest.overrideAttrs (oa: {
