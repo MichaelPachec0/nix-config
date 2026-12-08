@@ -94,13 +94,7 @@
               tree-sitter = prev.tree-sitter.overrideAttrs (old: {
                 patches =
                   (old.patches or [])
-                  ++ [
-                    ../overlays/tree-sitter-query-analysis-1-transition-cache.patch
-                    ../overlays/tree-sitter-query-analysis-2-insert-memo.patch
-                    ../overlays/tree-sitter-query-analysis-3-table-scan.patch
-                    ../overlays/tree-sitter-incremental-repeat-reuse.patch
-                    ../overlays/tree-sitter-changed-ranges-backport.patch
-                  ];
+                  ++ (patchSeries.readSeries ../overlays/tree-sitter);
               });
             }
           else prev.neovim-unwrapped;
