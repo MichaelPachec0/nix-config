@@ -117,7 +117,30 @@
           # nixpkgs' runtime/lua/vim/treesitter/languagetree.lua no longer
           # sets full_scan from has_combined_injections, or the patch fails
           # to apply.
-          patches = (old.patches or []) ++ (patchSeries.readSeries ../overlays/neovim);
+          #
+          # neovim-treesitter-region-index.patch (listed after the memo patch;
+          # it also applies without it): LanguageTree:is_valid() and _parse_regions() tested every
+          # included region against the requested range. markdown_inline has
+          # one region per paragraph, heading and table cell, so an 85k-line
+          # markdown buffer walked tens of thousands of regions per call,
+          # about 0.8 ms per is_valid() and 2,400 calls per 90 scrolls. The
+          # patch looks candidates up in an index of region bounds sorted by
+          # start; each candidate still goes through the original test.
+          # Measured, 85k-line transcript-shaped markdown in the
+          # cc-scrollback viewer, 90 scrolls, event-loop gaps >= 10 ms:
+          # 2.8-3.5 s -> 0.56-0.63 s; normal-size files unchanged. Tree
+          # state and highlight captures identical to unpatched on 16 files
+          # with edits. Not upstream (neovim master 2026-12-01 still has
+          # "TODO: Efficiently search for possibly intersecting regions using
+          # a binary search" in is_valid). DROP WHEN that loop is gone from
+          # nixpkgs' languagetree.lua, or the patch fails to apply. Check, with
+          # src=$(nix eval --raw nixpkgs#neovim-unwrapped.src):
+          #   grep -c 'TODO: Efficiently search for possibly intersecting' \
+          #     $src/runtime/lua/vim/treesitter/languagetree.lua
+          # 0 means upstream changed is_valid: read it, then drop or rebase.
+          patches =
+            (old.patches or [])
+            ++ (patchSeries.readSeries ../overlays/neovim);
           lua = old.lua.override {
             packageOverrides = final': prev': {
               neotest = prev'.neotest.overrideAttrs (oa: {

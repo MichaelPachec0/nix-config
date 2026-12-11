@@ -4,3 +4,5 @@
 # annotations. Unwired patches live in parked/.
 
 neovim-treesitter-injection-memo.patch
+
+neovim-treesitter-region-index.patch
