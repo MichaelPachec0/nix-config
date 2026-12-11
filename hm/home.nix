@@ -262,6 +262,7 @@ in {
     ../features/hm/kanshi
     ../features/hm/zsh
     ../features/hm/kitty
+    ../features/hm/claude-statusline
     ../features/hm/ssh
     ../features/hm/common
     ../features/hm/wayland
