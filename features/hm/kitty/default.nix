@@ -349,10 +349,20 @@ in {
     # running kitty to re-read kitty.conf after HM rewrites it. SIGUSR1 is
     # kitty's documented reload signal. A reload is cheap and idempotent, so we
     # fire on every switch rather than only when kitty.conf actually changed.
-    home.activation.reloadKitty =
-      lib.hm.dag.entryAfter ["linkGeneration"] ''
-        run ${pkgs.procps}/bin/pkill -USR1 -x kitty || true
-      '';
+    home.activation.reloadKitty = lib.hm.dag.entryAfter ["linkGeneration"] ''
+      run ${pkgs.procps}/bin/pkill -USR1 -x kitty || true
+    '';
+
+    # Claude Code hook command: titles Claude windows "<glyph> CC:<repo>:<session>"
+    # with a glyph per state (running, question, interrupted, stopped,
+    # completed). Wired to the hook events in ~/.claude/settings.json; it
+    # updates already-open sessions too. See cc-kitty-state.sh and cc_title.py.
+    home.packages = [
+      (pkgs.writeShellScriptBin "cc-kitty-state" ''
+        CC_TITLE_PY=${./cc_title.py} JQ=${pkgs.jq}/bin/jq \
+          exec ${pkgs.bash}/bin/bash ${./cc-kitty-state.sh} "$@"
+      '')
+    ];
 
     systemd.user.services.kitty-reclaim = {
       Unit.Description = "Push cold kitty scrollback pages into zswap.";
