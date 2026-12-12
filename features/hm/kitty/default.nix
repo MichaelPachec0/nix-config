@@ -195,6 +195,26 @@
       find "$dir" -name '*.ansi.zst' -mtime +30 -delete
     '';
   };
+
+  # kitty_mod+f and kitty_mod+g in a Claude Code window: kitty has no scrollback for it
+  # (fullscreen Claude draws on the alternate screen and writes no prompt
+  # marks), so cc_scrollback.py starts this viewer in an overlay instead of
+  # kitty-scrollback.nvim. nvim (cc_scrollback.lua) runs the renderer
+  # (cc_transcript.py, session transcript to markdown) and shows its output
+  # read-only with the kitty-scrollback.nvim keys. If the session has
+  # subagents, the full view starts with a menu of conversations. The text
+  # can hold secrets: it goes from a pipe into a buffer, never to a file.
+  # nvim is the one on PATH, as for kitty-scrollback.nvim.
+  ccScrollback = pkgs.writeShellApplication {
+    name = "cc-scrollback";
+    runtimeInputs = [pkgs.python3];
+    text = ''
+      # $1 transcript, $2 kitty window id, $3 "all" or "last" (newest turn).
+      CC_SCROLLBACK_PY=${./cc_transcript.py} CC_SCROLLBACK_TRANSCRIPT=$1 \
+        CC_SCROLLBACK_WINDOW=$2 CC_SCROLLBACK_MODE=''${3:-all} \
+        exec nvim -n -S ${./cc_scrollback.lua}
+    '';
+  };
 in {
   imports = [];
   options = {};
@@ -328,8 +348,11 @@ in {
           # the full history taken first. See kittySnapshot.
           "kitty_mod+alt+delete" = "combine : launch --type=background --stdin-source=@ansi_screen_scrollback ${kittySnapshot}/bin/kitty-snapshot @active-kitty-window-id : clear_terminal reset active";
 
-          "kitty_mod+f" = "kitty_scrollback_nvim";
-          "kitty_mod+g" = "kitty_scrollback_nvim --config ksb_builtin_last_cmd_output";
+          # Claude Code window: the session transcript (see ccScrollback),
+          # full on kitty_mod+f, newest turn only on kitty_mod+g.
+          # Any other window: kitty-scrollback.nvim, as before.
+          "kitty_mod+f" = "kitten ${./cc_scrollback.py} ${ccScrollback}/bin/cc-scrollback all kitty_scrollback_nvim";
+          "kitty_mod+g" = "kitten ${./cc_scrollback.py} ${ccScrollback}/bin/cc-scrollback last kitty_scrollback_nvim --config ksb_builtin_last_cmd_output";
           # "kitty_mod+j"
           # "kitty_mod+j"
         };
