@@ -1,0 +1,315 @@
+perf(treesitter): find a range's regions through an index
+
+LanguageTree:is_valid() and _parse_regions() test every included region
+of a tree against the requested range (languagetree.lua:367 and :423 in
+0.12.6; master keeps the "TODO: Efficiently search for possibly
+intersecting regions using a binary search"). markdown_inline has one
+region per paragraph, heading and table cell, so on an 85k-line markdown
+buffer each call walked tens of thousands of regions, about 0.8 ms per
+is_valid() and some 2,400 calls per 90 scrolls.
+
+Keep, per regions table, each region's bounds sorted by start with a
+running maximum of the ends, and look up the regions that may intercept a
+range with a binary search. The index is a superset: each candidate still
+goes through the original test, so results are unchanged. It covers a
+region's tree ranges too, is rebuilt whenever _regions is replaced (it is
+never changed in place), and is dropped when _parse_regions() stores a
+tree parsed from an older regions table. Trees with fewer than 64 regions,
+non-table ranges and ranges that match most regions keep the plain scan.
+
+--- a/runtime/lua/vim/treesitter/languagetree.lua
++++ b/runtime/lua/vim/treesitter/languagetree.lua
+@@ -100,6 +100,9 @@
+ ---@field private _regions table<integer, Range6[]>?
+ ---The total number of regions. Since _regions can have holes, we cannot simply read this value from #_regions.
+ ---@field private _num_regions integer
++---Bounds of each region, sorted by start, for range lookups (see _region_candidates). Rebuilt when
++---_regions is replaced; regions are never changed in place.
++---@field private _region_idx? table
+ ---List of regions this tree should manage and parse. If nil then regions are
+ ---taken from _trees. This is mostly a short-lived cache for included_regions()
+ ---@field private _lang string Language name
+@@ -356,6 +359,201 @@
+   return j > len2
+ end
+ 
++-- A LanguageTree with at least this many regions finds the regions that may intercept a range
++-- through an index instead of testing every region. A markdown buffer has one markdown_inline
++-- region per paragraph, heading and table cell: tens of thousands in a big file, tested on every
++-- is_valid() and parse().
++local REGION_INDEX_MIN = 64
++-- Positions are compared as one number, row * 2^31 + col, which is exact below these limits.
++local REGION_INDEX_MAX_ROW = 4194304
++local REGION_INDEX_MAX_COL = 2147483648
++
++--- Widens bounds `b` ({ start_key, end_key }) to cover `ranges`.
++---@param b number[]
++---@param ranges Range[]
++---@return boolean ok false if a position is outside the index limits
++local function widen_bounds(b, ranges)
++  for _, r in ipairs(ranges) do
++    local srow, scol, erow, ecol = Range.unpack4(r)
++    if
++      srow < 0
++      or scol < 0
++      or erow >= REGION_INDEX_MAX_ROW
++      or scol >= REGION_INDEX_MAX_COL
++      or ecol >= REGION_INDEX_MAX_COL
++    then
++      return false
++    end
++    local s, e = srow * REGION_INDEX_MAX_COL + scol, erow * REGION_INDEX_MAX_COL + ecol
++    if not b[1] or s < b[1] then
++      b[1] = s
++    end
++    if not b[2] or e > b[2] then
++      b[2] = e
++    end
++  end
++  return true
++end
++
++--- Whether the included ranges of `tree` lie within the bounds of `ranges`, the region it was
++--- parsed for. An empty region is always a candidate, so any tree fits it.
++---@param tree TSTree
++---@param ranges Range[]
++---@return boolean
++local function tree_within_region(tree, ranges)
++  if #ranges == 0 then
++    return true
++  end
++  local rb, tb = {}, {}
++  if not widen_bounds(rb, ranges) or not widen_bounds(tb, tree:included_ranges(false)) then
++    return false
++  end
++  return tb[1] == nil or (tb[1] >= rb[1] and tb[2] <= rb[2])
++end
++
++--- @private
++--- Index of the current regions, or nil when every region has to be tested. For each region the
++--- bounds cover its ranges and the included ranges of its tree, if it has one at build time. A tree
++--- parsed later normally lies within its region's bounds; _parse_regions() drops the index when it
++--- stores a tree parsed from an older table or one whose ranges fall outside its region.
++--- @return table?
++function LanguageTree:_region_index()
++  local regions = self._regions
++  if not regions or self._num_regions < REGION_INDEX_MIN then
++    return nil
++  end
++  local idx = self._region_idx
++  if idx and idx.regions == regions then
++    return not idx.disabled and idx or nil
++  end
++  local always, ids, skey, ekey, n = {}, {}, {}, {}, 0
++  for i, region in pairs(regions) do
++    if #region == 0 then
++      always[#always + 1] = i
++    else
++      local b = {}
++      local ok = widen_bounds(b, region)
++      local tree = self._trees[i]
++      if ok and tree then
++        ok = widen_bounds(b, tree:included_ranges(false))
++      end
++      if not ok then
++        self._region_idx = { regions = regions, disabled = true }
++        return nil
++      end
++      n = n + 1
++      ids[n], skey[n], ekey[n] = i, b[1], b[2]
++    end
++  end
++  local sorted = true
++  for k = 2, n do
++    if skey[k] < skey[k - 1] then
++      sorted = false
++      break
++    end
++  end
++  if not sorted then
++    local order = {} ---@type integer[]
++    for k = 1, n do
++      order[k] = k
++    end
++    table.sort(order, function(a, c)
++      return skey[a] < skey[c]
++    end)
++    local ids2, skey2, ekey2 = {}, {}, {}
++    for k, o in ipairs(order) do
++      ids2[k], skey2[k], ekey2[k] = ids[o], skey[o], ekey[o]
++    end
++    ids, skey, ekey = ids2, skey2, ekey2
++  end
++  -- pmax[k]: largest end of entries 1..k, so a backwards scan can stop early.
++  local pmax, m = {}, -math.huge
++  for k = 1, n do
++    if ekey[k] > m then
++      m = ekey[k]
++    end
++    pmax[k] = m
++  end
++  idx = { regions = regions, always = always, ids = ids, skey = skey, ekey = ekey, pmax = pmax, n = n }
++  self._region_idx = idx
++  return idx
++end
++
++--- @private
++--- Ascending indices of the regions that may intercept `range` (a superset: callers still test
++--- each one), or nil when every region has to be tested.
++--- @param range boolean|Range|Range[]?
++--- @return integer[]?
++function LanguageTree:_region_candidates(range)
++  if type(range) ~= 'table' or range[1] == nil then
++    return nil
++  end
++  local idx = self:_region_index()
++  if not idx then
++    return nil
++  end
++  local list = type(range[1]) == 'table' and range or { range }
++  local seen, out = {}, {} ---@type table<integer,true>, integer[]
++  for _, i in ipairs(idx.always) do
++    seen[i] = true
++    out[#out + 1] = i
++  end
++  local ids, skey, ekey, pmax = idx.ids, idx.skey, idx.ekey, idx.pmax
++  for _, q in ipairs(list) do
++    local qsr, qsc, qer, qec = Range.unpack4(q)
++    if
++      type(qsr) ~= 'number'
++      or type(qsc) ~= 'number'
++      or type(qer) ~= 'number'
++      or type(qec) ~= 'number'
++      or qsc < 0
++      or qsc >= REGION_INDEX_MAX_COL
++      or qec >= REGION_INDEX_MAX_COL
++    then
++      return nil
++    end
++    -- A region intercepts q only if it starts before q ends and ends after q starts.
++    local qs, qe = qsr * REGION_INDEX_MAX_COL + qsc, qer * REGION_INDEX_MAX_COL + math.max(qec, 0)
++    local lo, hi = 0, idx.n
++    while lo < hi do
++      local mid = math.floor((lo + hi + 1) / 2)
++      if skey[mid] < qe then
++        lo = mid
++      else
++        hi = mid - 1
++      end
++    end
++    local k = lo
++    while k >= 1 and pmax[k] > qs do
++      if ekey[k] > qs and not seen[ids[k]] then
++        seen[ids[k]] = true
++        out[#out + 1] = ids[k]
++      end
++      k = k - 1
++    end
++    if #out > idx.n / 4 then
++      return nil -- most regions match: the plain scan is cheaper
++    end
++  end
++  table.sort(out)
++  return out
++end
++
++--- Whether region `i` is invalid and intercepts `range`, so it has to be parsed for it.
++--- @param self vim.treesitter.LanguageTree
++--- @param i integer
++--- @param region Range6[]
++--- @param range boolean|Range|Range[]?
++--- @return boolean
++local function region_needs_parse(self, i, region, range)
++  return not self._valid_regions[i]
++    and (
++      intercepts_region(region, range)
++      or (self._trees[i] and intercepts_region(self._trees[i]:included_ranges(false), range))
++    )
++    or false
++end
++
+ --- Returns whether this LanguageTree is valid, i.e., |LanguageTree:trees()| reflects the latest
+ --- state of the source. If invalid, user should call |LanguageTree:parse()|.
+ ---@param exclude_children boolean? whether to ignore the validity of children (default `false`)
+@@ -368,16 +566,25 @@
+     if not range then
+       return false
+     end
+-    -- TODO: Efficiently search for possibly intersecting regions using a binary search
+-    for i, region in pairs(self:included_regions()) do
+-      if
+-        not valid_regions[i]
+-        and (
+-          intercepts_region(region, range)
+-          or (self._trees[i] and intercepts_region(self._trees[i]:included_ranges(false), range))
+-        )
+-      then
+-        return false
++    local regions = self:included_regions()
++    local candidates = self:_region_candidates(range)
++    if candidates then
++      for _, i in ipairs(candidates) do
++        if region_needs_parse(self, i, regions[i], range) then
++          return false
++        end
++      end
++    else
++      for i, region in pairs(regions) do
++        if
++          not valid_regions[i]
++          and (
++            intercepts_region(region, range)
++            or (self._trees[i] and intercepts_region(self._trees[i]:included_ranges(false), range))
++          )
++        then
++          return false
++        end
+       end
+     end
+   end
+@@ -425,14 +632,23 @@
+ 
+   -- If there are no ranges, set to an empty list
+   -- so the included ranges in the parser are cleared.
+-  for i, ranges in pairs(self:included_regions()) do
+-    if
+-      not self._valid_regions[i]
+-      and (
+-        intercepts_region(ranges, range)
+-        or (self._trees[i] and intercepts_region(self._trees[i]:included_ranges(false), range))
+-      )
+-    then
++  local regions = self:included_regions()
++  local candidates = self:_region_candidates(range)
++  local iter, iter_state, iter_init ---@type function, any, any
++  if candidates then
++    local k = 0
++    iter = function()
++      k = k + 1
++      local i = candidates[k]
++      if i then
++        return i, regions[i]
++      end
++    end
++  else
++    iter, iter_state, iter_init = pairs(regions)
++  end
++  for i, ranges in iter, iter_state, iter_init do
++    if region_needs_parse(self, i, ranges, range) then
+       self._parser:set_included_ranges(ranges)
+ 
+       local parse_time, tree, tree_changes = tcall(
+@@ -463,6 +679,13 @@
+ 
+       self:_do_callback('changedtree', tree_changes, tree)
+       self._trees[i] = tree
++      local idx = self._region_idx
++      if idx and (idx.regions ~= regions or not tree_within_region(tree, ranges)) then
++        -- Parsed from an older regions table, or (the parser is shared, so an async parse resumed
++        -- after another parse can return a tree for other ranges) its ranges lie outside the
++        -- region: the index bounds may no longer cover it.
++        self._region_idx = nil
++      end
+       vim.list_extend(changes, tree_changes)
+ 
+       total_parse_time = total_parse_time + parse_time

@@ -1,4 +1,7 @@
 {inputs, ...}: let
+  # Patch stacks live in overlays/<project>/series (+ project.toml); see
+  # helpers/patch-series.nix and the patch-migrate tool.
+  patchSeries = import ./patch-series.nix;
   # A module that applies the given overlay list. Works for both NixOS and
   # home-manager (standalone) since both expose `nixpkgs.overlays`.
   mkOverlayModules = overlays: {nixpkgs.overlays = overlays;};
@@ -26,15 +29,126 @@
       # WORKAROUND: the neotest lua package fails its tests under nixpkgs, so
       # build it with doCheck off inside neovim's lua set. Drop this override
       # when https://github.com/nvim-neotest/neotest/issues/530 is fixed.
-      neovim-unwrapped = prev.neovim-unwrapped.overrideAttrs (old: {
-        lua = old.lua.override {
-          packageOverrides = final': prev': {
-            neotest = prev'.neotest.overrideAttrs (oa: {
-              doCheck = false;
-            });
+      #
+      # tree-sitter query compile patches (ON: set the flag below to false to
+      # build neovim against the stock libtree-sitter). nvim compiles a
+      # language's queries the first time that language is shown, and nearly
+      # all of that time is ts_query__perform_analysis in lib/src/query.c.
+      # Measured on tree-sitter 0.26.11 (2026-11-30), instructions to compile
+      # all five query kinds nvim-treesitter ships, stock -> patched:
+      # typescript 2146 M -> 837 M, cpp 3355 M -> 1103 M, javascript 1176 M
+      # -> 424 M, python 762 M -> 330 M, rust 1016 M -> 436 M, nix 98 M ->
+      # 63 M. Analysis results compared identical on all 1154 queries of the
+      # 320 installed grammars, and the debug traces on 39 of them.
+      #   1: cache the parse-table transitions of each subgraph position
+      #      instead of recomputing them for every analysis state.
+      #   2: skip the sorted-set search for a state that the previous search
+      #      found present, as long as nothing was inserted since.
+      #   3: parse-table scan: look subgraphs up through a table, and handle
+      #      each action list once per state.
+      # Only neovim's copy is patched (`.override`), so nothing else that
+      # depends on tree-sitter is rebuilt. All three are written against
+      # 0.26.11, apply in this order, and need a rebase when query.c changes.
+      #
+      # tree-sitter-incremental-repeat-reuse.patch (same flag) is upstream
+      # tree-sitter PR #6153 (merged 2026-11-16, not in 0.26.11), rebased to
+      # 0.26.11. Stock marks every node reduced by a repeat rule (`*_repeat1`)
+      # fragile, because the table entry also holds the repetition SHIFT that
+      # the parser skips, so an edit inside a long list re-shifts every
+      # element. Measured median reparse per one-char edit, stock -> patched:
+      # nixpkgs python-packages.nix 16.4 -> 0.05 ms, all-packages.nix 3.4 ->
+      # 0.04 ms, maintainer-list.nix 9.3 -> 0.04 ms, 7k-line json 0.64 ->
+      # 0.02 ms, 7.5k-line yaml 10.8 -> 0.06 ms; full parses unchanged.
+      # Random-edit fuzz (incremental vs fresh parse, nix json lua python
+      # yaml): no difference on error-free text; on text with syntax errors
+      # error recovery can pick another tree, as stock also does.
+      #
+      # tree-sitter-changed-ranges-backport.patch (same flag) backports four
+      # upstream commits to lib/src/get_changed_ranges.c: df34e2e8 and
+      # b5c74b4d (perf: end-byte-only compares, deferred external token
+      # lookup) and 0ee93ac8 and 4d790343 (fixes: don't trust a match partway
+      # through a node, or on a rebuilt node with errors). nvim diffs old and
+      # new tree after every parse, and with the repeat patch that diff was
+      # most of the per-keystroke cost. Measured in nvim (LanguageTree:parse
+      # after a one-char edit, median), before -> after: python-packages.nix
+      # 11 -> 5.7 ms, maintainer-list.nix 7.5 -> 2.6 ms, all-packages.nix
+      # 2.6 -> 1.1 ms. Changed ranges checked sound (upstream scope-sequence
+      # method) on about 11k reparses in 5 languages; trees unchanged.
+      # DROP WHEN nixpkgs' tree-sitter source already has the fixed code (none
+      # of it is in v0.27.2, the latest release on 2026-12-01). Check the code,
+      # not commit ancestry: patch releases are cherry-picks with new hashes.
+      # On each nixpkgs bump, with src=$(nix eval --raw nixpkgs#tree-sitter.src):
+      #   grep -c 'shift.repetition) action_count--' $src/lib/src/parser.c
+      #   grep -c prev_external_subtree $src/lib/src/get_changed_ranges.c
+      # First > 0: drop tree-sitter-incremental-repeat-reuse.patch (upstream
+      # d3f46095). Second > 0: drop tree-sitter-changed-ranges-backport.patch
+      # (upstream df34e2e8 0ee93ac8 4d790343 b5c74b4d). Both 0 on 0.26.11. If
+      # only the first is > 0, the release may already carry df34e2e8 (an
+      # ancestor of d3f46095), so expect to trim the changed-ranges patch.
+      neovim-unwrapped = let
+        enableTreeSitterQueryAnalysisPatches = true;
+        base =
+          if enableTreeSitterQueryAnalysisPatches
+          then
+            prev.neovim-unwrapped.override {
+              tree-sitter = prev.tree-sitter.overrideAttrs (old: {
+                patches =
+                  (old.patches or [])
+                  ++ (patchSeries.readSeries ../overlays/tree-sitter);
+              });
+            }
+          else prev.neovim-unwrapped;
+      in
+        base.overrideAttrs (old: {
+          # neovim-treesitter-injection-memo.patch: a combined injection
+          # (markdown_inline html_tag, markdown html_block) makes nvim rerun
+          # the injection query on every parsed tree of that language after
+          # any region is parsed, so each markdown scroll rescanned all inline
+          # trees seen so far. The patch keeps each injected tree's matches,
+          # keyed by the TSTree object (an edit or reparse makes a new one),
+          # and replays them. Root trees are not kept: they are reparsed on
+          # every change, and on a 66k-line file their entry cost 26 MB of
+          # Lua heap. Measured, 90 page scrolls, real UI, 0.12.6, stock ->
+          # patched: LuaSnip DOC.md 0.76-0.82 -> 0.49-0.52 s, tokio
+          # CHANGELOG 0.63-0.71 -> 0.33-0.40 s, snacks CHANGELOG 1.9 ->
+          # 0.8-0.87 s. Injection trees and highlight captures identical to
+          # stock on 4 files with edits, sync and async parsing. Not upstream
+          # (neovim master 2026-12-01 still scans every tree). DROP WHEN
+          # nixpkgs' runtime/lua/vim/treesitter/languagetree.lua no longer
+          # sets full_scan from has_combined_injections, or the patch fails
+          # to apply.
+          #
+          # neovim-treesitter-region-index.patch (listed after the memo patch;
+          # it also applies without it): LanguageTree:is_valid() and _parse_regions() tested every
+          # included region against the requested range. markdown_inline has
+          # one region per paragraph, heading and table cell, so an 85k-line
+          # markdown buffer walked tens of thousands of regions per call,
+          # about 0.8 ms per is_valid() and 2,400 calls per 90 scrolls. The
+          # patch looks candidates up in an index of region bounds sorted by
+          # start; each candidate still goes through the original test.
+          # Measured, 85k-line transcript-shaped markdown in the
+          # cc-scrollback viewer, 90 scrolls, event-loop gaps >= 10 ms:
+          # 2.8-3.5 s -> 0.56-0.63 s; normal-size files unchanged. Tree
+          # state and highlight captures identical to unpatched on 16 files
+          # with edits. Not upstream (neovim master 2026-12-01 still has
+          # "TODO: Efficiently search for possibly intersecting regions using
+          # a binary search" in is_valid). DROP WHEN that loop is gone from
+          # nixpkgs' languagetree.lua, or the patch fails to apply. Check, with
+          # src=$(nix eval --raw nixpkgs#neovim-unwrapped.src):
+          #   grep -c 'TODO: Efficiently search for possibly intersecting' \
+          #     $src/runtime/lua/vim/treesitter/languagetree.lua
+          # 0 means upstream changed is_valid: read it, then drop or rebase.
+          patches =
+            (old.patches or [])
+            ++ (patchSeries.readSeries ../overlays/neovim);
+          lua = old.lua.override {
+            packageOverrides = final': prev': {
+              neotest = prev'.neotest.overrideAttrs (oa: {
+                doCheck = false;
+              });
+            };
           };
-        };
-      });
+        });
       # The custom vim plugins now live in flake-playground and are injected via
       # inputs.flake-playground.overlays.vimPlugins (added to the list below).
       # Only the one non-moved override remains here.

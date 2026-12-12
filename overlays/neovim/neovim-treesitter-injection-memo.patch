@@ -1,0 +1,132 @@
+perf(treesitter): reuse a tree's injection matches when it is unchanged
+
+A query with a combined injection (markdown_inline's html_tag, markdown's
+html_block) makes LanguageTree:_get_injections scan every tree whole
+(full_scan, languagetree.lua:1102 in 0.12.6) each time any region was
+parsed. Scrolling a markdown buffer parses a few new inline regions per
+screen, so every scroll reran the injection query on all inline trees
+parsed so far. Keep the matches of each whole-tree scan in a weak table
+keyed by the TSTree object and replay them when the same tree is scanned
+whole again. A reparsed or edited tree is a new object, and a reload
+clears the table, so results are the same as a fresh scan. Only injected
+trees are kept: a root tree is reparsed on every change, so its entry
+would never be reused and would hold every match of the buffer.
+
+--- a/runtime/lua/vim/treesitter/languagetree.lua
++++ b/runtime/lua/vim/treesitter/languagetree.lua
+@@ -88,6 +88,9 @@
+ ---@field private _children table<string,vim.treesitter.LanguageTree> Injected languages
+ ---@field private _injection_query vim.treesitter.Query Queries defining injected languages
+ ---@field private _processed_injection_region Range[]? Range for which injections have been processed
++---Injection query matches of each tree, from its last whole-tree scan. Weak keys: a tree that is
++---reparsed or edited is a new TSTree object, so a stale entry is never looked up again.
++---@field private _injection_memo table<TSTree, vim.treesitter.languagetree.InjectionMemo>
+ ---@field private _opts table Options
+ ---@field private _parser TSParser Parser for language
+ ---Table of regions for which the tree is currently running an async parse
+@@ -148,6 +151,7 @@
+     _injection_query = injections[lang] and query.parse(lang, injections[lang])
+       or query.get(lang, 'injections'),
+     _processed_injection_region = nil,
++    _injection_memo = setmetatable({}, { __mode = 'k' }),
+     _valid_regions = {},
+     _num_valid_regions = 0,
+     _num_regions = 1,
+@@ -264,6 +268,7 @@
+ 
+   -- buffer was reloaded, reparse all trees
+   if reload then
++    self._injection_memo = setmetatable({}, { __mode = 'k' })
+     for _, t in pairs(self._trees) do
+       self:_do_callback('changedtree', t:included_ranges(true), t)
+     end
+@@ -966,6 +971,18 @@
+ ---@field combined boolean
+ ---@field regions Range6[][]
+ 
++---@nodoc
++---@class vim.treesitter.languagetree.InjectionMatch
++---@field pattern integer
++---@field lang string
++---@field combined boolean
++---@field ranges Range6[]
++
++---@nodoc
++---@class vim.treesitter.languagetree.InjectionMemo
++---@field parent_ranges Range6[]?
++---@field matches vim.treesitter.languagetree.InjectionMatch[]
++
+ ---@alias vim.treesitter.languagetree.Injection table<string,table<integer,vim.treesitter.languagetree.InjectionElem>>
+ 
+ ---@param t vim.treesitter.languagetree.Injection
+@@ -1119,22 +1136,55 @@
+       scan_region = range
+     end
+ 
+-    for _, r in ipairs(scan_region) do
+-      local start_line, _, end_line, _ = Range.unpack4(r)
+-      for pattern, match, metadata in
+-        self._injection_query:iter_matches(root_node, self._source, start_line, end_line + 1)
+-      do
+-        local lang, combined, ranges = self:_get_injection(match, metadata)
+-        if lang then
+-          add_injection(injections, pattern, lang, combined, ranges, parent_ranges, result)
+-        else
+-          self:_log('match from injection query failed for pattern', pattern)
++    -- A whole-tree scan of a tree that was already scanned whole gives the same matches: the tree
++    -- object is unchanged, so its text is too (an edit or reparse makes a new object, a reload
++    -- clears the memo). Combined injections force a whole-tree scan of every tree after any region
++    -- is parsed, so without this a scroll that parses a few new regions reruns the query on all of
++    -- them (thousands of inline trees in a big markdown buffer).
++    local memo = full_scan and self._injection_memo[tree] or nil
++    if
++      memo
++      and (memo.parent_ranges == parent_ranges or vim.deep_equal(memo.parent_ranges, parent_ranges))
++    then
++      for _, m in ipairs(memo.matches) do
++        local ranges = {} ---@type Range6[]
++        for i, r in ipairs(m.ranges) do
++          ranges[i] = { unpack(r) }
+         end
+-
+-        -- Check the current function duration against the timeout, if it exists.
+-        local current_time = hrtime()
+-        self:_subtract_time(thread_state, current_time - start)
+-        start = hrtime()
++        add_injection(injections, m.pattern, m.lang, m.combined, ranges, parent_ranges, result)
++      end
++    else
++      -- Only injected trees (self._regions set) are kept. A root tree is reparsed on every change,
++      -- so its entry would never be reused, and on a big buffer it holds every match of the file.
++      local matches = (full_scan and self._regions) and {} or nil ---@type vim.treesitter.languagetree.InjectionMatch[]?
++      for _, r in ipairs(scan_region) do
++        local start_line, _, end_line, _ = Range.unpack4(r)
++        for pattern, match, metadata in
++          self._injection_query:iter_matches(root_node, self._source, start_line, end_line + 1)
++        do
++          local lang, combined, ranges = self:_get_injection(match, metadata)
++          if lang then
++            if matches then
++              local copy = {} ---@type Range6[]
++              for i, rr in ipairs(ranges) do
++                copy[i] = { unpack(rr) }
++              end
++              matches[#matches + 1] =
++                { pattern = pattern, lang = lang, combined = combined, ranges = copy }
++            end
++            add_injection(injections, pattern, lang, combined, ranges, parent_ranges, result)
++          else
++            self:_log('match from injection query failed for pattern', pattern)
++          end
++
++          -- Check the current function duration against the timeout, if it exists.
++          local current_time = hrtime()
++          self:_subtract_time(thread_state, current_time - start)
++          start = hrtime()
++        end
++      end
++      if matches then
++        self._injection_memo[tree] = { parent_ranges = parent_ranges, matches = matches }
+       end
+     end
+   end

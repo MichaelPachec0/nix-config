@@ -1,0 +1,8 @@
+# neovim patch stack, in apply order. Read by helpers/patch-series.nix
+# (Nix) and patch-migrate. Comment lines directly above an entry are
+# that patch's rationale; '#@ key: value' lines are patch-migrate
+# annotations. Unwired patches live in parked/.
+
+neovim-treesitter-injection-memo.patch
+
+neovim-treesitter-region-index.patch

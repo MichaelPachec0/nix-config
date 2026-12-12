@@ -1,0 +1,14 @@
+# tree-sitter patch stack, in apply order. Read by helpers/patch-series.nix
+# (Nix) and patch-migrate. Comment lines directly above an entry are
+# that patch's rationale; '#@ key: value' lines are patch-migrate
+# annotations. Unwired patches live in parked/.
+
+tree-sitter-query-analysis-1-transition-cache.patch
+
+tree-sitter-query-analysis-2-insert-memo.patch
+
+tree-sitter-query-analysis-3-table-scan.patch
+
+tree-sitter-incremental-repeat-reuse.patch
+
+tree-sitter-changed-ranges-backport.patch
