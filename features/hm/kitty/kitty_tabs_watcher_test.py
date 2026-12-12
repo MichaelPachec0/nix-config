@@ -228,5 +228,27 @@ class HookTests(unittest.TestCase):
             self.assertFalse(os.path.exists(p))
 
 
+class HealCwdTest(unittest.TestCase):
+    def setUp(self):
+        self.start = os.getcwd()
+        self.addCleanup(os.chdir, self.start)
+
+    def test_valid_directory_is_left_alone(self):
+        self.assertFalse(w.heal_cwd())
+        self.assertEqual(os.getcwd(), self.start)
+
+    def test_removed_directory_moves_to_home(self):
+        with tempfile.TemporaryDirectory() as home:
+            gone = tempfile.mkdtemp()
+            os.chdir(gone)
+            os.rmdir(gone)
+            with self.assertRaises(OSError):
+                os.getcwd()
+            with mock.patch.dict(os.environ, {'HOME': home}):
+                self.assertTrue(w.heal_cwd())
+            self.assertEqual(os.getcwd(), os.path.realpath(home))
+            os.chdir(self.start)
+
+
 if __name__ == '__main__':
     unittest.main()

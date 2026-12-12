@@ -9,6 +9,9 @@
 # kitty imports (add_timer, current_focused_os_window_id) happen lazily inside
 # the hooks so the pure helpers can be imported and tested without kitty.
 #
+# The watcher also keeps kitty's own working directory valid (heal_cwd): it
+# is the one hook that runs in every kitty and on every focus change.
+#
 # on_tab_bar_dirty and on_quit are dispatched only from GLOBAL watchers, so
 # this module must be loaded with the `watcher` option in kitty.conf, not
 # attached per window.
@@ -148,6 +151,21 @@ def _poke(boss: Any) -> None:
     _debouncer.poke()
 
 
+def heal_cwd() -> bool:
+    # kitty starts a window that has no explicit directory in its own
+    # working directory (os.getcwd() in kitty/child.py). If that directory
+    # was removed after kitty started, getcwd fails and so does every such
+    # launch, the kitty-scrollback.nvim loading window among them. Move
+    # kitty to the home directory, as kitty itself does at startup when its
+    # directory is not valid. Returns True if it had to move.
+    try:
+        os.getcwd()
+        return False
+    except OSError:
+        os.chdir(os.path.expanduser('~'))
+        return True
+
+
 def on_load(boss: Any, data: Dict[str, Any]) -> None:
     _guard(lambda: _poke(boss))
 
@@ -157,6 +175,7 @@ def on_tab_bar_dirty(boss: Any, window: Any, data: Dict[str, Any]) -> None:
 
 
 def on_focus_change(boss: Any, window: Any, data: Dict[str, Any]) -> None:
+    _guard(heal_cwd)
     _guard(lambda: _poke(boss))
 
 
