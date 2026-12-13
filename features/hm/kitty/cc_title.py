@@ -53,6 +53,10 @@ VAR_STATE = "cc_state"
 VAR_TRANSCRIPT = "cc_transcript"
 VAR_OFFSET = "cc_offset"
 VAR_AGENTS = "cc_agents"  # comma-separated ids of running subagents
+# Set by cc_scrollback.py on its transcript overlay: the view marker
+# ("<<" / "<" or "[T]" / "[L]"). A kitty tab shows the title of its active
+# window, so while that overlay is open it must carry the Claude title too.
+VAR_VIEW = "cc_view"
 TIMER_ATTR = "_cc_title_timer"
 INTERRUPT = "[Request interrupted by user"
 BUSY_HINT = "esc to interrupt"
@@ -113,6 +117,23 @@ def _clear(window: Any) -> None:
         window.user_vars.pop(k, None)
     if window.override_title is not None and _ours(window):
         window.set_title(None)
+    _sync_overlays(window)
+
+
+def _sync_overlays(window: Any) -> None:
+    # Title each transcript overlay over this window "<window title> <marker>",
+    # so the tab title (and the window switcher that reads it) keeps the
+    # glyph, subagent count and CC:<repo>:<session> while the overlay is open.
+    tab = window.tabref()
+    if tab is None:
+        return
+    for w in tab:
+        marker = w.user_vars.get(VAR_VIEW)
+        if w is window or not marker or w.overlay_parent is not window:
+            continue
+        title = f"{window.title} {marker}"
+        if w.override_title != title:
+            w.set_title(title)
 
 
 def _agents(window: Any) -> set[str]:
@@ -137,6 +158,7 @@ def _refresh(window: Any) -> None:
     title = " ".join(p for p in parts if p)
     if window.override_title != title:
         window.set_title(title)
+    _sync_overlays(window)
 
 
 def on_title_change(boss: Any, window: Any, data: dict[str, Any]) -> None:
