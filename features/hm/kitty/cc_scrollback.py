@@ -8,7 +8,10 @@
 #
 # This file is a kitty kitten that runs inside the kitty process:
 #
-#   map <key> kitten cc_scrollback.py <viewer> <mode> <fallback action ...>
+#   map <key> kitten cc_scrollback.py [--marker=STYLE] <viewer> <mode> <fallback action ...>
+#
+# --marker picks how the overlay title marks the view (see MARKERS); the
+# default is "arrows". Home Manager can pass it later from an option.
 #
 # If Claude Code runs in the active window, <viewer> starts in an overlay
 # with the transcript path, the window id and <mode> as arguments (mode
@@ -22,6 +25,24 @@ from kittens.tui.handler import result_handler
 
 CLAUDE_NAMES = frozenset({"claude", ".claude-wrapped"})
 VAR_TRANSCRIPT = "cc_transcript"
+# The overlay title is "<Claude window title> <marker>", so the tab title
+# (and the window switcher that reads it) keeps the session metadata.
+# cc_title.py keeps it up to date through this user var on the overlay,
+# which holds the marker.
+VAR_VIEW = "cc_view"
+# Marker per style and mode ("all" = full transcript, "last" = newest turn).
+# "arrows": "<" looks back, the reverse of the ">" running glyph.
+MARKERS = {
+    "arrows": {"all": "<<", "last": "<"},
+    "letters": {"all": "[T]", "last": "[L]"},
+}
+DEFAULT_MARKER = "arrows"
+MARKER_FLAG = "--marker="
+
+
+def _marker(style: str, mode: str) -> str:
+    styles = MARKERS.get(style, MARKERS[DEFAULT_MARKER])
+    return styles.get(mode, styles["all"])
 
 
 def _claude_runs(window: Any) -> bool:
@@ -59,13 +80,20 @@ def handle_result(
 ) -> None:
     _heal_cwd()
     window = boss.window_id_map.get(target_window_id)
-    if window is None or len(args) < 3:
+    if window is None:
         return
-    viewer, mode, fallback = args[1], args[2], " ".join(args[3:])
+    args = args[1:]
+    style = DEFAULT_MARKER
+    if args and args[0].startswith(MARKER_FLAG):
+        style = args.pop(0)[len(MARKER_FLAG) :]
+    if len(args) < 2:
+        return
+    viewer, mode, fallback = args[0], args[1], " ".join(args[2:])
     # The user var outlives a crashed claude (no SessionEnd hook), so also
     # require a live claude process in the window.
     path = window.user_vars.get(VAR_TRANSCRIPT, "")
     if path and os.path.isfile(path) and _claude_runs(window):
+        marker = _marker(style, mode)
         boss.call_remote_control(
             window,
             (
@@ -73,7 +101,8 @@ def handle_result(
                 "--type=overlay",
                 "--cwd=current",
                 f"--source-window=id:{window.id}",
-                "--title=Claude transcript",
+                f"--title={window.title} {marker}",
+                f"--var={VAR_VIEW}={marker}",
                 viewer,
                 path,
                 str(window.id),
