@@ -26,7 +26,7 @@
     runtimeInputs = [pkgs.python3];
     text = ''
       export PYTHONPATH=${hyprIpc}''${PYTHONPATH:+:$PYTHONPATH}
-      exec python3 ${./hypr_window_keeper.py} ${configJson} "$@"
+      exec python3 -P ${./hypr_window_keeper.py} ${configJson} "$@"
     '';
   };
 in {

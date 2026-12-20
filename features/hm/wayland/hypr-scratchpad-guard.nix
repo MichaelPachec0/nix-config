@@ -26,7 +26,7 @@
     runtimeInputs = [pkgs.python3 pkgs.libnotify];
     text = ''
       export PYTHONPATH=${hyprPy}''${PYTHONPATH:+:$PYTHONPATH}
-      exec python3 ${./hypr_scratchpad_guard.py} "$@"
+      exec python3 -P ${./hypr_scratchpad_guard.py} "$@"
     '';
   };
 in {

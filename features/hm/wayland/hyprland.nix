@@ -520,7 +520,7 @@
   hy3LayoutScript = pkgs.writeShellApplication {
     name = "hy3-layout";
     runtimeInputs = [pkgs.python3 pkgs.latest.hyprland];
-    text = ''exec python3 ${./hy3_layout.py} "$@"'';
+    text = ''exec python3 -P ${./hy3_layout.py} "$@"'';
   };
   # NOTE: no keybind yet (deferred). hy3-layout is on PATH via home.packages. To
   # add one later, mirror hy3ProjectBind and append it to the `bind = ...` list
@@ -568,7 +568,7 @@
       fi
       # Fallback: one-shot run when the daemon isn't up.
       export PYTHONPATH=${hyprIpc}''${PYTHONPATH:+:$PYTHONPATH}
-      exec python3 ${./scratchpad_cycle.py} "$@"
+      exec python3 -P ${./scratchpad_cycle.py} "$@"
     '';
   };
 in {
