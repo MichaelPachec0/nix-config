@@ -68,6 +68,25 @@
       MemoryZSwapWriteback = false;
     };
   };
+
+  # io.latency target for the desktop slices. They are siblings of agents.slice
+  # under user@.service, and when a slice's average IO latency on the disk
+  # goes over its target the kernel cuts its siblings' queue depth, i.e.
+  # throttles the agents' builds. The scheduler cannot do this: kyber ignores
+  # IO priority. A rust-lld link in agents.slice wrote ~3400 small IOs/s to
+  # /home (io full avg10 56-68%) on 2026-12-01. Measured from app.slice under
+  # 4 parallel 4K O_DIRECT writers in agents.slice, a 4K write+fsync went from
+  # median 8.9 / p90 23.3 ms to 5.7 / 20.4 ms with this target: a modest,
+  # noisy gain. Cached reads (rofi's startup) were unaffected either way.
+  # The target is on the whole disk: dm-crypt runs without workqueues on
+  # this kernel, so bios reach nvme0n1 still tagged with the cgroup that
+  # issued them. Only siblings are throttled; nix-daemon builds in
+  # system.slice are not.
+  withIoLatency = unit:
+    unit
+    // {
+      sliceConfig = unit.sliceConfig // {IODeviceLatencyTargetSec = "/dev/nvme0n1 10ms";};
+    };
 in {
   # ---- sysctl (thanatos-only; RAM-size dependent) -------------------------
   # The compressed-swap policy quad (swappiness / page-cluster / watermark_*)
@@ -504,14 +523,18 @@ in {
     overrideStrategy = "asDropin";
     serviceConfig = {
       MemoryAccounting = true;
+      # Hard ceiling every user unit inherits; the stock 8M is below the 25M
+      # store-preload-lock pins (rofi's binary plus its 61 libraries, so a
+      # press under memory pressure does not page them back in for ~1.5 s).
+      LimitMEMLOCK = "64M";
       MemoryLow = guiReserve;
       ManagedOOMPreference = "avoid";
       MemoryZSwapWriteback = false;
     };
   };
-  systemd.user.slices.session = protectSlice;
-  systemd.user.slices.app = protectSlice;
-  systemd.user.slices.background = protectSlice;
+  systemd.user.slices.session = withIoLatency protectSlice;
+  systemd.user.slices.app = withIoLatency protectSlice;
+  systemd.user.slices.background = withIoLatency protectSlice;
 
   # Claude sessions: 6-7 at once, each compiling or booting VMs outside nix, so
   # none of it reaches nix-daemon's budget. The claude wrapper in
