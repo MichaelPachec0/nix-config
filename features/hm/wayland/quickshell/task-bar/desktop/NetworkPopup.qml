@@ -407,6 +407,68 @@ Lib.BasePopup {
                 }
             }
 
+            // WiFi-on-ethernet policy. A system watcher turns the WiFi radio off
+            // while wired ethernet is usable; this picks when: on link, only
+            // when the wired port has internet, or never. Shown on the Wi-Fi
+            // and Ethernet tabs, hidden where the watcher does not exist.
+            ColumnLayout {
+                Layout.fillWidth: true
+                visible: pop.net.wifiAutoAvailable && pop.selectedTab !== "vpn"
+                spacing: 4
+                Text {
+                    Layout.fillWidth: true
+                    text: "Disable WiFi on ethernet"
+                    color: pop.theme.textSecondary
+                    font.family: pop.theme.textFont
+                    font.pixelSize: 10
+                    font.weight: Font.Bold
+                }
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 4
+                    Repeater {
+                        model: [
+                            {mode: "link", label: "On link"},
+                            {mode: "internet", label: "On internet"},
+                            {mode: "off", label: "Never"}
+                        ]
+                        Rectangle {
+                            id: autoSeg
+                            required property var modelData
+                            readonly property bool chosen: pop.net.wifiAutoMode === autoSeg.modelData.mode
+                            Layout.fillWidth: true
+                            Layout.preferredWidth: 1 // equal thirds
+                            implicitHeight: 26
+                            radius: 6
+                            color: autoSeg.chosen ? pop.theme.accent : (segHover.hovered ? pop.theme.bgItemHover : pop.theme.bgItem)
+                            Text {
+                                anchors.centerIn: parent
+                                text: autoSeg.modelData.label
+                                color: autoSeg.chosen ? pop.theme.textOnAccent : pop.theme.textPrimary
+                                font.family: pop.theme.textFont
+                                font.pixelSize: 11
+                                font.weight: autoSeg.chosen ? Font.Bold : Font.Normal
+                            }
+                            HoverHandler {
+                                id: segHover
+                            }
+                            MouseArea {
+                                anchors.fill: parent
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: pop.net.setWifiAutoMode(autoSeg.modelData.mode)
+                            }
+                        }
+                    }
+                }
+                Text {
+                    Layout.fillWidth: true
+                    text: pop.net.wiredState === "internet" ? "Ethernet: internet OK" : (pop.net.wiredState === "link" ? "Ethernet: connected, no internet" : "Ethernet: not connected")
+                    color: pop.net.wiredState === "internet" ? pop.theme.accentGreen : pop.theme.textSecondary
+                    font.family: pop.theme.textFont
+                    font.pixelSize: 10
+                }
+            }
+
             // Disconnect button: visible only when a Wi-Fi connection is active.
             Rectangle {
                 Layout.fillWidth: true

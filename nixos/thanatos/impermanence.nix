@@ -58,6 +58,16 @@
       "/var/lib/zerotier-one"   # ZeroTier node identity
       # confirmed services
       "/var/lib/NetworkManager"
+      # wifi-on-ethernet mode chosen in the bar. Owner and mode are stated
+      # here, not only in tmpfiles: on the first switch tmpfiles ran before
+      # this bind mount existed, and the fresh root:root 0755 source directory
+      # then covered what tmpfiles had set, so the bar could not write the mode.
+      {
+        directory = "/var/lib/wifi-ethernet-auto";
+        user = "root";
+        group = "networkmanager";
+        mode = "2775";
+      }
       "/etc/NetworkManager/system-connections"
       "/var/lib/bluetooth"
       "/var/lib/fprint"

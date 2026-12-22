@@ -1,6 +1,7 @@
 pragma ComponentBehavior: Bound
 import QtQml
 import Quickshell
+import Quickshell.Io
 
 // Shared network state for the bar widget + popups: radio/connectivity, the
 // primary connection (wired or Wi-Fi) with SSID/BSSID/IP/gateway/signal/name,
@@ -190,6 +191,60 @@ QtObject {
         svc.signalVal = v.signal;
         svc.wifiUuid = v.wifiUuid;
         svc.conns = v.conns;
+    }
+
+    // --- WiFi-on-ethernet policy (system watcher wifi-ethernet-auto) ---------
+    // A root service turns the WiFi radio off while wired ethernet is usable.
+    // It publishes what it sees in a status file and takes its mode from a
+    // one-word file in a directory that group networkmanager may write.
+    // Both are read with FileView (inotify), so this adds no fork to the 4s
+    // poll. On a host without the service the status file is absent,
+    // wifiAutoAvailable stays false and the popup hides the control.
+    readonly property string _wifiAutoStatusPath: "/run/wifi-ethernet-auto/status"
+    readonly property string _wifiAutoModePath: "/var/lib/wifi-ethernet-auto/mode"
+    property bool wifiAutoAvailable: false
+    property string wifiAutoMode: "internet" // "link" | "internet" | "off"
+    property string wiredState: "no-carrier" // "no-carrier" | "link" | "internet"
+
+    function _validAutoMode(m) {
+        return m === "link" || m === "internet" || m === "off";
+    }
+    function _applyAutoStatus(text) {
+        String(text).split(/\r?\n/).forEach(function (line) {
+            var i = line.indexOf("=");
+            if (i < 0)
+                return;
+            var k = line.slice(0, i);
+            var v = line.slice(i + 1).trim();
+            if (k === "state" && (v === "no-carrier" || v === "link" || v === "internet"))
+                svc.wiredState = v;
+            else if (k === "mode" && svc._validAutoMode(v))
+                svc.wifiAutoMode = v; // what the watcher applied wins
+        });
+    }
+    // Set locally first so the selector moves at once; the watcher picks the
+    // file up by inotify and confirms through the status file.
+    function setWifiAutoMode(mode) {
+        if (!svc._validAutoMode(mode))
+            return;
+        svc.wifiAutoMode = mode;
+        svc._wifiAutoModeFile.setText(mode + "\n");
+    }
+    property FileView _wifiAutoStatusFile: FileView {
+        path: svc._wifiAutoStatusPath
+        watchChanges: true
+        printErrors: false
+        onFileChanged: reload()
+        onLoaded: {
+            svc.wifiAutoAvailable = true;
+            svc._applyAutoStatus(text());
+        }
+        onLoadFailed: svc.wifiAutoAvailable = false
+    }
+    // Write-only from here: the mode shown comes from the status file.
+    property FileView _wifiAutoModeFile: FileView {
+        path: svc._wifiAutoModePath
+        printErrors: false
     }
 
     property CommandPoll statusPoll: CommandPoll {
